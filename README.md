@@ -19,6 +19,15 @@
 
 </div>
 
+## Experimental FPC 10a5:9200 branch
+
+This fork/branch contains experimental single-sample RAW support for the
+`10a5:9200` FPC Sensor Controller. It is usable for manual
+`fprintd-enroll`/`fprintd-verify` testing, but it is not a mature security
+implementation and is not recommended for PAM login or screen unlock yet.
+
+See [FPC9200_SINGLE_RAW.md](./FPC9200_SINGLE_RAW.md) before installing.
+
 ## History
 
 **LibFPrint** was originally developed as part of an

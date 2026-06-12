@@ -19,14 +19,33 @@
 #include "drivers_api.h"
 #include "fpc.h"
 
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+
+#include <math.h>
+
 #define FP_COMPONENT "fpcmoc"
 #define MAX_ENROLL_SAMPLES (25)
 #define CTRL_TIMEOUT (2000)
-#define DATA_TIMEOUT (5000)
+#define DATA_TIMEOUT (20000)
 
 /* Usb port setting */
-#define EP_IN (1 | FPI_USB_ENDPOINT_IN)
+#define EP_IN_DEFAULT (1 | FPI_USB_ENDPOINT_IN)
+#define EP_IN_FPC9200 (2 | FPI_USB_ENDPOINT_IN)
 #define EP_IN_MAX_BUF_SIZE (2048)
+#define FPC_9200_RAW_MATCH_THRESHOLD (500)
+#define FPC_9200_RAW_SEARCH_RADIUS (24)
+#define FPC_9200_RAW_OFFSET_PENALTY (7)
+#define FPC_9200_RAW_TEMPLATE_MAGIC "F9RM"
+#define FPC_9200_RAW_TEMPLATE_VERSION 1
+#define FPC_9200_RAW_TEMPLATE_HEADER_LEN 16
+
+static const guint8 fpc9200_default_psk[] = {
+  0x04, 0x48, 0x4b, 0xb5, 0x2a, 0xb5, 0x7e, 0x46,
+  0xa5, 0x97, 0x45, 0x00, 0x91, 0x5f, 0x4b, 0x98,
+  0x4d, 0xe4, 0xd1, 0x16, 0x5d, 0x2e, 0x35, 0x9d,
+  0x75, 0x45, 0x89, 0x60, 0x10, 0xe5, 0x0e, 0x13,
+};
 
 struct _FpiDeviceFpcMoc
 {
@@ -40,9 +59,22 @@ struct _FpiDeviceFpcMoc
   gint          max_immobile_stage;
   gint          max_stored_prints;
   guint         cmd_data_timeout;
+  guint8        ep_in;
+  guint         image_drain_remaining;
+  guint         image_blocks_remaining;
+  gsize         image_evt_len;
+  guint8        image_evt_data[EP_IN_MAX_BUF_SIZE];
+  SSL_CTX      *tls_ctx;
+  SSL          *tls_ssl;
+  BIO          *tls_rbio;
+  BIO          *tls_wbio;
+  GByteArray   *capture_plain;
+  FpPrint      *enroll_print;
   guint8       *dbid;
   gboolean      do_cleanup;
   GCancellable *interrupt_cancellable;
+  GByteArray   *multisample_buf;
+  guint         multisample_count;
 };
 
 G_DEFINE_TYPE (FpiDeviceFpcMoc, fpi_device_fpcmoc, FP_TYPE_DEVICE);
@@ -64,6 +96,7 @@ typedef struct
 
 static const FpIdEntry id_table[] = {
   { .vid = 0x10A5,  .pid = 0xFFE0,  },
+  { .vid = 0x10A5,  .pid = 0x9200,  },
   { .vid = 0x10A5,  .pid = 0xA305,  },
   { .vid = 0x10A5,  .pid = 0xA306,  },
   { .vid = 0x10A5,  .pid = 0xDA04,  },
@@ -76,6 +109,453 @@ static const FpIdEntry id_table[] = {
   /* terminating entry */
   { .vid = 0,  .pid = 0,  .driver_data = 0 },
 };
+
+static gboolean fpc_is_9200 (FpDevice *device);
+
+static guint32
+fpc_normalize_evt_cmdid (guint32 cmdid)
+{
+  if (cmdid <= 0xff)
+    return cmdid;
+
+  return cmdid >> 24;
+}
+
+static gboolean
+fpc_should_keep_waiting_for_arm (FpDevice    *device,
+                                 CommandData *data,
+                                 void        *evt_data)
+{
+  pfpc_cmd_response_t presp = evt_data;
+  guint32 evt_cmdid;
+
+  if (!data || !evt_data || data->request != FPC_CMD_ARM)
+    return FALSE;
+
+  evt_cmdid = fpc_normalize_evt_cmdid (presp->evt_hdr.cmdid);
+
+  return evt_cmdid == FPC_EVT_ARM_RESULT ||
+         evt_cmdid == FPC_EVT_FINGER_UP ||
+         (fpc_is_9200 (device) && evt_cmdid != FPC_EVT_FINGER_DWN);
+}
+
+static guint8
+fpc_get_ep_in (FpDevice *device)
+{
+  GUsbDevice *usb_dev = fpi_device_get_usb_device (device);
+
+  if (g_usb_device_get_pid (usb_dev) == 0x9200)
+    return EP_IN_FPC9200;
+
+  return EP_IN_DEFAULT;
+}
+
+static gboolean
+fpc_is_9200 (FpDevice *device)
+{
+  return g_usb_device_get_pid (fpi_device_get_usb_device (device)) == 0x9200;
+}
+
+static unsigned int
+fpc9200_psk_cb (SSL                 *ssl,
+                const char          *identity,
+                unsigned char       *psk,
+                unsigned int         max_psk_len)
+{
+  (void) ssl;
+
+  fp_dbg ("FPC9200 TLS PSK identity: %s", identity ? identity : "(null)");
+
+  if (!identity || g_strcmp0 (identity, "Disum PSK") != 0)
+    return 0;
+
+  if (max_psk_len < sizeof (fpc9200_default_psk))
+    return 0;
+
+  memcpy (psk, fpc9200_default_psk, sizeof (fpc9200_default_psk));
+  return sizeof (fpc9200_default_psk);
+}
+
+static GError *
+fpc_openssl_error (const char *context)
+{
+  unsigned long err = ERR_get_error ();
+  g_autofree gchar *msg = NULL;
+
+  if (err)
+    msg = g_strdup_printf ("%s: %s", context, ERR_error_string (err, NULL));
+  else
+    msg = g_strdup (context);
+
+  return fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL, "%s", msg);
+}
+
+static void
+fpc9200_tls_clear (FpiDeviceFpcMoc *self)
+{
+  if (self->tls_ssl)
+    {
+      SSL_free (self->tls_ssl);
+      self->tls_ssl = NULL;
+      self->tls_rbio = NULL;
+      self->tls_wbio = NULL;
+    }
+
+  if (self->tls_ctx)
+    {
+      SSL_CTX_free (self->tls_ctx);
+      self->tls_ctx = NULL;
+    }
+}
+
+static gboolean
+fpc_sync_ctrl (FpDevice            *device,
+               GUsbDeviceDirection direction,
+               guint8              request,
+               guint16             value,
+               guint8             *buffer,
+               gsize               len,
+               gsize              *actual_length,
+               GError            **error)
+{
+  g_autoptr(FpiUsbTransfer) transfer = fpi_usb_transfer_new (device);
+
+  fpi_usb_transfer_fill_control (transfer,
+                                 direction,
+                                 G_USB_DEVICE_REQUEST_TYPE_VENDOR,
+                                 G_USB_DEVICE_RECIPIENT_DEVICE,
+                                 request,
+                                 value,
+                                 0,
+                                 len);
+
+  if (buffer && len && direction == G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE)
+    memcpy (transfer->buffer, buffer, len);
+
+  if (!fpi_usb_transfer_submit_sync (transfer, CTRL_TIMEOUT, error))
+    return FALSE;
+
+  if (buffer && len && direction == G_USB_DEVICE_DIRECTION_DEVICE_TO_HOST)
+    memcpy (buffer, transfer->buffer, transfer->actual_length);
+
+  if (actual_length)
+    *actual_length = transfer->actual_length;
+
+  fp_dbg ("sync ctrl %s request=0x%x value=0x%x len=%zu actual=%zd",
+          direction == G_USB_DEVICE_DIRECTION_DEVICE_TO_HOST ? "IN" : "OUT",
+          request,
+          value,
+          len,
+          transfer->actual_length);
+
+  return TRUE;
+}
+
+static gboolean
+fpc_sync_bulk_in (FpDevice  *device,
+                  guint8    *buffer,
+                  gsize      len,
+                  gsize     *actual_length,
+                  GError   **error)
+{
+  FpiDeviceFpcMoc *self = FPI_DEVICE_FPCMOC (device);
+  g_autoptr(FpiUsbTransfer) transfer = fpi_usb_transfer_new (device);
+
+  fpi_usb_transfer_fill_bulk (transfer, self->ep_in, len);
+
+  if (!fpi_usb_transfer_submit_sync (transfer, DATA_TIMEOUT, error))
+    return FALSE;
+
+  memcpy (buffer, transfer->buffer, transfer->actual_length);
+
+  if (actual_length)
+    *actual_length = transfer->actual_length;
+
+  fp_dbg ("sync bulk IN ep=0x%x actual=%zd", self->ep_in, transfer->actual_length);
+  return TRUE;
+}
+
+static gboolean
+fpc9200_read_tls_event_sync (FpDevice  *device,
+                             guint8    *out,
+                             gsize      out_len,
+                             gsize     *actual_length,
+                             GError   **error)
+{
+  guint8 buf[EP_IN_MAX_BUF_SIZE] = {0};
+  gsize actual = 0;
+  guint32 evt_len;
+  gsize payload_len;
+  gsize got;
+
+  if (!fpc_sync_bulk_in (device, buf, sizeof (buf), &actual, error))
+    return FALSE;
+
+  if (actual < sizeof (evt_hdr_t))
+    {
+      g_set_error (error,
+                   G_IO_ERROR,
+                   G_IO_ERROR_INVALID_DATA,
+                   "Short TLS event (%zu bytes)",
+                   actual);
+      return FALSE;
+    }
+
+  evt_len = GUINT32_FROM_BE (((pfpc_cmd_response_t) buf)->evt_hdr.length);
+  payload_len = evt_len - sizeof (evt_hdr_t);
+  got = actual - sizeof (evt_hdr_t);
+
+  if (fpc_normalize_evt_cmdid (((pfpc_cmd_response_t) buf)->evt_hdr.cmdid) != FPC_CMD_TLS_INIT ||
+      evt_len < sizeof (evt_hdr_t) ||
+      payload_len > out_len ||
+      got > payload_len)
+    {
+      g_set_error (error,
+                   G_IO_ERROR,
+                   G_IO_ERROR_INVALID_DATA,
+                   "Invalid TLS event cmd=0x%x evt_len=%u actual=%zu",
+                   ((pfpc_cmd_response_t) buf)->evt_hdr.cmdid,
+                   evt_len,
+                   actual);
+      return FALSE;
+    }
+
+  memcpy (out, buf + sizeof (evt_hdr_t), got);
+
+  while (got < payload_len)
+    {
+      if (!fpc_sync_bulk_in (device, buf, sizeof (buf), &actual, error))
+        return FALSE;
+
+      if (got + actual > payload_len)
+        {
+          g_set_error (error,
+                       G_IO_ERROR,
+                       G_IO_ERROR_INVALID_DATA,
+                       "TLS event continuation too long got=%zu actual=%zu payload=%zu",
+                       got,
+                       actual,
+                       payload_len);
+          return FALSE;
+        }
+
+      memcpy (out + got, buf, actual);
+      got += actual;
+    }
+
+  *actual_length = payload_len;
+  fp_dbg ("Read TLS event payload len=%zu", payload_len);
+  return TRUE;
+}
+
+static gboolean
+fpc9200_tls_flush_sync (FpiDeviceFpcMoc *self,
+                        GError        **error)
+{
+  guint8 out[2048];
+
+  while (BIO_pending (self->tls_wbio) > 0)
+    {
+      int len = BIO_read (self->tls_wbio, out, sizeof (out));
+
+      if (len <= 0)
+        break;
+
+      if (!fpc_sync_ctrl (FP_DEVICE (self),
+                          G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE,
+                          FPC_CMD_TLS_DATA,
+                          1,
+                          out,
+                          len,
+                          NULL,
+                          error))
+        return FALSE;
+    }
+
+  return TRUE;
+}
+
+static void
+fpc9200_tls_consume_payload (FpiDeviceFpcMoc *self,
+                             const guint8    *payload,
+                             gsize            payload_len)
+{
+  guint8 decrypted[EP_IN_MAX_BUF_SIZE] = {0};
+
+  if (!self->tls_ssl || payload_len == 0)
+    return;
+
+  if (BIO_write (self->tls_rbio, payload, payload_len) != (int) payload_len)
+    {
+      fp_warn ("Failed to feed 10a5:9200 TLS application data");
+      return;
+    }
+
+  while (TRUE)
+    {
+      int n = SSL_read (self->tls_ssl, decrypted, sizeof (decrypted));
+
+      if (n > 0)
+        {
+          g_autoptr(GString) prefix = g_string_new (NULL);
+          int dump_len = MIN (n, 32);
+
+          for (int i = 0; i < dump_len; i++)
+            g_string_append_printf (prefix, "%02x", decrypted[i]);
+
+          fp_dbg ("10a5:9200 decrypted TLS payload len=%d prefix=%s",
+                  n,
+                  prefix->str);
+          if (self->capture_plain)
+            g_byte_array_append (self->capture_plain, decrypted, n);
+          continue;
+        }
+
+      switch (SSL_get_error (self->tls_ssl, n))
+        {
+        case SSL_ERROR_WANT_READ:
+        case SSL_ERROR_WANT_WRITE:
+          return;
+
+        default:
+          fp_warn ("Failed to decrypt 10a5:9200 TLS payload");
+          return;
+        }
+    }
+}
+
+static void
+fpc9200_complete_get_img (FpiDeviceFpcMoc *self,
+                          CommandData     *data,
+                          FpiSsm          *cmd_ssm)
+{
+  fpc_cmd_response_t evt_data = {0};
+
+  evt_data.evt_hdr.cmdid = FPC_EVT_IMG;
+  evt_data.evt_hdr.length = GUINT32_TO_BE (sizeof (evt_hdr_t));
+  evt_data.evt_hdr.status = 0;
+
+  if (data->callback)
+    data->callback (self, (guint8 *) &evt_data, NULL);
+
+  self->image_evt_len = 0;
+  self->image_blocks_remaining = 0;
+  self->image_drain_remaining = 0;
+  fpi_ssm_mark_completed (cmd_ssm);
+}
+
+static gboolean
+fpc9200_tls_init_sync (FpiDeviceFpcMoc *self,
+                       GError        **error)
+{
+  guint8 tls_key[1000] = {0};
+  guint8 tls_payload[EP_IN_MAX_BUF_SIZE] = {0};
+  gsize actual = 0;
+
+  fp_dbg ("Starting 10a5:9200 TLS initialization");
+  fpc9200_tls_clear (self);
+  OPENSSL_init_ssl (0, NULL);
+
+  if (!fpc_sync_ctrl (FP_DEVICE (self),
+                      G_USB_DEVICE_DIRECTION_DEVICE_TO_HOST,
+                      FPC_CMD_GET_TLS_KEY,
+                      0,
+                      tls_key,
+                      sizeof (tls_key),
+                      &actual,
+                      error))
+    return FALSE;
+
+  fp_dbg ("GET_TLS_KEY returned %zu bytes", actual);
+
+  if (!fpc_sync_ctrl (FP_DEVICE (self),
+                      G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE,
+                      FPC_CMD_TLS_INIT,
+                      1,
+                      NULL,
+                      0,
+                      NULL,
+                      error))
+    return FALSE;
+
+  self->tls_ctx = SSL_CTX_new (TLS_server_method ());
+  if (!self->tls_ctx)
+    {
+      g_propagate_error (error, fpc_openssl_error ("Failed to create TLS context"));
+      return FALSE;
+    }
+
+  SSL_CTX_set_min_proto_version (self->tls_ctx, TLS1_2_VERSION);
+  SSL_CTX_set_max_proto_version (self->tls_ctx, TLS1_2_VERSION);
+
+  if (SSL_CTX_set_cipher_list (self->tls_ctx, "PSK-AES128-CBC-SHA256") != 1)
+    {
+      g_propagate_error (error, fpc_openssl_error ("Failed to set TLS cipher"));
+      return FALSE;
+    }
+
+  SSL_CTX_set_psk_server_callback (self->tls_ctx, fpc9200_psk_cb);
+
+  self->tls_ssl = SSL_new (self->tls_ctx);
+  if (!self->tls_ssl)
+    {
+      g_propagate_error (error, fpc_openssl_error ("Failed to create TLS session"));
+      return FALSE;
+    }
+
+  self->tls_rbio = BIO_new (BIO_s_mem ());
+  self->tls_wbio = BIO_new (BIO_s_mem ());
+  SSL_set_bio (self->tls_ssl, self->tls_rbio, self->tls_wbio);
+  SSL_set_accept_state (self->tls_ssl);
+
+  for (guint i = 0; i < 20; i++)
+    {
+      int ret = SSL_do_handshake (self->tls_ssl);
+      int ssl_error = SSL_get_error (self->tls_ssl, ret);
+
+      fp_dbg ("TLS handshake iter=%u ret=%d err=%d state=%s",
+              i,
+              ret,
+              ssl_error,
+              SSL_state_string_long (self->tls_ssl));
+
+      if (!fpc9200_tls_flush_sync (self, error))
+        return FALSE;
+
+      if (ret == 1)
+        {
+          fp_dbg ("10a5:9200 TLS handshake completed");
+          return TRUE;
+        }
+
+      if (ssl_error != SSL_ERROR_WANT_READ &&
+          ssl_error != SSL_ERROR_WANT_WRITE)
+        {
+          g_propagate_error (error, fpc_openssl_error ("TLS handshake failed"));
+          return FALSE;
+        }
+
+      if (!fpc9200_read_tls_event_sync (FP_DEVICE (self),
+                                        tls_payload,
+                                        sizeof (tls_payload),
+                                        &actual,
+                                        error))
+        return FALSE;
+
+      if (BIO_write (self->tls_rbio, tls_payload, actual) != (int) actual)
+        {
+          g_propagate_error (error, fpc_openssl_error ("Failed to feed TLS data"));
+          return FALSE;
+        }
+    }
+
+  g_set_error (error,
+               G_IO_ERROR,
+               G_IO_ERROR_TIMED_OUT,
+               "Timed out during 10a5:9200 TLS handshake");
+  return FALSE;
+}
+
 
 static void
 fpc_suspend_resume_cb (FpiUsbTransfer *transfer,
@@ -137,7 +617,12 @@ fpc_cmd_receive_cb (FpiUsbTransfer *transfer,
     }
 
   ssm_state = fpi_ssm_get_cur_state (transfer->ssm);
-  fp_dbg ("%s current ssm request: %d state: %d", G_STRFUNC, data->request, ssm_state);
+  fp_dbg ("%s current ssm request: 0x%x state: %d cmdtype: %d actual_length: %ld",
+          G_STRFUNC,
+          data->request,
+          ssm_state,
+          data->cmdtype,
+          transfer->actual_length);
 
   /* clean cmd_ssm except capture command for suspend/resume case */
   if (ssm_state != FPC_CMD_SEND || data->request != FPC_CMD_ARM)
@@ -163,6 +648,7 @@ fpc_cmd_receive_cb (FpiUsbTransfer *transfer,
       if (ssm_state == FPC_CMD_GET_DATA)
         {
           fpc_cmd_response_t evt_data = {0};
+          guint32 evt_len = 0;
           fp_dbg ("%s recv evt data length: %ld", G_STRFUNC, transfer->actual_length);
           if (transfer->actual_length == 0)
             {
@@ -172,10 +658,109 @@ fpc_cmd_receive_cb (FpiUsbTransfer *transfer,
               return;
             }
 
+          if (data->request == FPC_CMD_GET_IMG && self->image_drain_remaining > 0)
+            {
+              if (fpc_is_9200 (device))
+                fpc9200_tls_consume_payload (self,
+                                             transfer->buffer,
+                                             transfer->actual_length);
+
+              self->image_drain_remaining = (transfer->actual_length >= self->image_drain_remaining) ?
+                                            0 :
+                                            self->image_drain_remaining - transfer->actual_length;
+
+              if (self->image_drain_remaining > 0)
+                {
+                  fp_dbg ("%s draining GET_IMG payload, %u bytes remaining",
+                          G_STRFUNC,
+                          self->image_drain_remaining);
+                  fpi_ssm_jump_to_state (transfer->ssm, FPC_CMD_GET_DATA);
+                  return;
+                }
+
+              fp_dbg ("%s completed GET_IMG payload drain", G_STRFUNC);
+              if (self->image_blocks_remaining > 1)
+                {
+                  self->image_blocks_remaining--;
+                  fp_dbg ("%s waiting for next GET_IMG block, %u blocks remaining",
+                          G_STRFUNC,
+                          self->image_blocks_remaining);
+                  fpi_ssm_jump_to_state (transfer->ssm, FPC_CMD_GET_DATA);
+                  return;
+                }
+
+              if (fpc_is_9200 (device))
+                {
+                  fpc9200_complete_get_img (self, data, transfer->ssm);
+                  return;
+                }
+
+              memcpy (&evt_data, self->image_evt_data, self->image_evt_len);
+
+              if (data->callback)
+                data->callback (self, (guint8 *) &evt_data, NULL);
+
+              self->image_evt_len = 0;
+              self->image_blocks_remaining = 0;
+              fpi_ssm_mark_completed (transfer->ssm);
+              return;
+            }
+
           memcpy (&evt_data, transfer->buffer, transfer->actual_length);
+
+          if (data->request == FPC_CMD_GET_IMG &&
+              transfer->actual_length >= sizeof (evt_hdr_t))
+            {
+              evt_len = GUINT32_FROM_BE (((pfpc_cmd_response_t) transfer->buffer)->evt_hdr.length);
+
+              if (fpc_is_9200 (device))
+                fpc9200_tls_consume_payload (self,
+                                             transfer->buffer + sizeof (evt_hdr_t),
+                                             transfer->actual_length - sizeof (evt_hdr_t));
+
+              if (evt_len > transfer->actual_length)
+                {
+                  if (self->image_evt_len == 0)
+                    {
+                      self->image_evt_len = MIN ((gsize) transfer->actual_length,
+                                                 sizeof (self->image_evt_data));
+                      memcpy (self->image_evt_data, transfer->buffer, self->image_evt_len);
+                    }
+                  self->image_drain_remaining = evt_len - transfer->actual_length;
+                  fp_dbg ("%s draining GET_IMG payload length %u, %u bytes remaining",
+                          G_STRFUNC,
+                          evt_len,
+                          self->image_drain_remaining);
+                  fpi_ssm_jump_to_state (transfer->ssm, FPC_CMD_GET_DATA);
+                  return;
+                }
+
+              if (self->image_blocks_remaining > 1)
+                {
+                  self->image_blocks_remaining--;
+                  fp_dbg ("%s waiting for next GET_IMG block, %u blocks remaining",
+                          G_STRFUNC,
+                          self->image_blocks_remaining);
+                  fpi_ssm_jump_to_state (transfer->ssm, FPC_CMD_GET_DATA);
+                  return;
+                }
+
+              if (fpc_is_9200 (device))
+                {
+                  fpc9200_complete_get_img (self, data, transfer->ssm);
+                  return;
+                }
+            }
 
           if (data->callback)
             data->callback (self, (guint8 *) &evt_data, NULL);
+
+          if (fpc_should_keep_waiting_for_arm (device, data, &evt_data))
+            {
+              fp_dbg ("%s keep waiting for ARM completion event", G_STRFUNC);
+              fpi_ssm_jump_to_state (transfer->ssm, FPC_CMD_GET_DATA);
+              return;
+            }
 
           fpi_ssm_mark_completed (transfer->ssm);
           return;
@@ -242,8 +827,28 @@ fpc_send_ctrl_cmd (FpDevice *dev)
                            fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
     }
 
-  fp_dbg ("%s CMD: 0x%x, value: 0x%x, index: %x type: %d", G_STRFUNC,
-          cmd_data->request, cmd_data->value, cmd_data->index, cmdtype);
+  fp_dbg ("%s SEND CMD: request=0x%x value=0x%x index=0x%x type=%d data_len=%zu",
+          G_STRFUNC,
+          cmd_data->request,
+          cmd_data->value,
+          cmd_data->index,
+          cmdtype,
+          cmd_data->data_len);
+
+  if (cmd_data->request == FPC_CMD_GET_IMG)
+    {
+      self->image_drain_remaining = 0;
+      self->image_blocks_remaining = fpc_is_9200 (dev) ? 11 : 1;
+      self->image_evt_len = 0;
+
+      if (fpc_is_9200 (dev))
+        {
+          if (!self->capture_plain)
+            self->capture_plain = g_byte_array_new ();
+          else
+            g_byte_array_set_size (self->capture_plain, 0);
+        }
+    }
 
   transfer = fpi_usb_transfer_new (dev);
   fpi_usb_transfer_fill_control (transfer,
@@ -300,7 +905,7 @@ fpc_cmd_run_state (FpiSsm   *ssm,
     case FPC_CMD_GET_DATA:
       transfer = fpi_usb_transfer_new (dev);
       transfer->ssm = ssm;
-      fpi_usb_transfer_fill_bulk (transfer, EP_IN, EP_IN_MAX_BUF_SIZE);
+      fpi_usb_transfer_fill_bulk (transfer, self->ep_in, EP_IN_MAX_BUF_SIZE);
       fpi_usb_transfer_submit (transfer,
                                self->cmd_data_timeout,
                                self->interrupt_cancellable,
@@ -418,6 +1023,7 @@ fpc_evt_cb (FpiDeviceFpcMoc *self,
             GError          *error)
 {
   pfpc_cmd_response_t presp = NULL;
+  guint32 evt_cmdid = 0;
 
   if (!check_data (data, &error))
     {
@@ -427,8 +1033,9 @@ fpc_evt_cb (FpiDeviceFpcMoc *self,
     }
 
   presp = (pfpc_cmd_response_t) data;
+  evt_cmdid = fpc_normalize_evt_cmdid (presp->evt_hdr.cmdid);
 
-  switch (presp->evt_hdr.cmdid)
+  switch (evt_cmdid)
     {
     case FPC_EVT_FID_DATA:
       fp_dbg ("%s Enum Fids: status = %d, NumFids = %d", G_STRFUNC,
@@ -450,6 +1057,11 @@ fpc_evt_cb (FpiDeviceFpcMoc *self,
       fp_dbg ("%s INIT: FW version: %s", G_STRFUNC, (gchar *) presp->evt_inited.fw_version);
       break;
 
+    case FPC_EVT_ARM_RESULT:
+      fp_dbg ("%s ARM result event received (status=%d), continue waiting",
+              G_STRFUNC, presp->evt_hdr.status);
+      return;
+
     case FPC_EVT_FINGER_DWN:
       fp_dbg ("%s Got finger down event (%d)", G_STRFUNC, presp->evt_hdr.status);
       fpi_device_report_finger_status_changes (FP_DEVICE (self),
@@ -463,6 +1075,18 @@ fpc_evt_cb (FpiDeviceFpcMoc *self,
         }
       break;
 
+    case FPC_EVT_FINGER_UP:
+      fp_dbg ("%s Got finger up event (%d)", G_STRFUNC, presp->evt_hdr.status);
+      fpi_device_report_finger_status_changes (FP_DEVICE (self),
+                                               FP_FINGER_STATUS_NONE,
+                                               FP_FINGER_STATUS_PRESENT);
+      if (self->task_ssm &&
+          (fpi_ssm_get_cur_state (self->task_ssm) == FPC_ENROLL_CAPTURE ||
+           fpi_ssm_get_cur_state (self->task_ssm) == FPC_VERIFY_CAPTURE))
+        return;
+
+      break;
+
     case FPC_EVT_IMG:
       fp_dbg ("%s Got capture event", G_STRFUNC);
       fpi_device_report_finger_status_changes (FP_DEVICE (self),
@@ -470,10 +1094,27 @@ fpc_evt_cb (FpiDeviceFpcMoc *self,
                                                FP_FINGER_STATUS_PRESENT);
       break;
 
+    case FPC_EVT_REFRESH_SENSOR:
+      fp_dbg ("%s Refresh sensor event (%d)", G_STRFUNC, presp->evt_hdr.status);
+      break;
+
     default:
+      if (fpc_is_9200 (FP_DEVICE (self)) &&
+          self->task_ssm &&
+          (fpi_ssm_get_cur_state (self->task_ssm) == FPC_ENROLL_CAPTURE ||
+           fpi_ssm_get_cur_state (self->task_ssm) == FPC_VERIFY_CAPTURE))
+        {
+          fp_dbg ("%s Ignoring 10a5:9200 ARM-side event raw=0x%x parsed=0x%x",
+                  G_STRFUNC,
+                  presp->evt_hdr.cmdid,
+                  evt_cmdid);
+          return;
+        }
+
       fpi_ssm_mark_failed (self->task_ssm,
                            fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-                                                     "Unknown Evt (0x%x)!", presp->evt_hdr.cmdid));
+                                                     "Unknown Evt raw=0x%x parsed=0x%x!",
+                                                     presp->evt_hdr.cmdid, evt_cmdid));
       return;
     }
 
@@ -621,7 +1262,7 @@ fpc_template_list_cb (FpiDeviceFpcMoc *self,
     }
 
   presp = (pfpc_cmd_response_t) data;
-  if (presp->evt_hdr.cmdid != FPC_EVT_FID_DATA)
+  if (fpc_normalize_evt_cmdid (presp->evt_hdr.cmdid) != FPC_EVT_FID_DATA)
     {
       fpi_device_list_complete (FP_DEVICE (self),
                                 NULL,
@@ -937,6 +1578,457 @@ fpc_enroll_commit_cb (FpiDeviceFpcMoc *self,
 
 
 static void
+fpc_next_state_cb (FpiDeviceFpcMoc *self,
+                   void            *data,
+                   GError          *error)
+{
+  if (error)
+    {
+      fp_err ("%s error: %s", G_STRFUNC, error->message);
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  fp_dbg ("%s completed, jumping to next task state", G_STRFUNC);
+  fpi_ssm_next_state (self->task_ssm);
+}
+
+static void
+fpc_enroll_9200_kpi_cb (FpiDeviceFpcMoc *self,
+                        void            *data,
+                        GError          *error)
+{
+  if (!check_data (data, &error))
+    {
+      fp_err ("%s error: %s", G_STRFUNC, error->message);
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  fp_dbg ("%s received KPI data for 10a5:9200 sample %d",
+          G_STRFUNC,
+          self->enroll_stage + 1);
+  fpi_ssm_next_state (self->task_ssm);
+}
+
+static const guint8 *
+fpc9200_capture_image_data (FpiDeviceFpcMoc *self,
+                            gsize          *image_len,
+                            GError        **error)
+{
+  const guint image_offset = sizeof (evt_hdr_t) + 12;
+  const guint len = 112 * 88;
+
+  if (!self->capture_plain || self->capture_plain->len < image_offset + len)
+    {
+      g_set_error (error,
+                   G_IO_ERROR,
+                   G_IO_ERROR_INVALID_DATA,
+                   "10a5:9200 capture too short: %u bytes",
+                   self->capture_plain ? self->capture_plain->len : 0);
+      return NULL;
+    }
+
+  *image_len = len;
+  return self->capture_plain->data + image_offset;
+}
+
+static GVariant *
+fpc9200_raw_template_variant_new (const guint8 *image_data,
+                                  guint         image_count)
+{
+  g_autoptr(GByteArray) out = NULL;
+  guint16 width = GUINT16_TO_LE (112);
+  guint16 height = GUINT16_TO_LE (88);
+  guint16 count = GUINT16_TO_LE (image_count);
+  guint32 image_size = GUINT32_TO_LE (FPC_9200_IMAGE_SIZE);
+  guint8 header[FPC_9200_RAW_TEMPLATE_HEADER_LEN] = {0};
+
+  out = g_byte_array_sized_new (FPC_9200_RAW_TEMPLATE_HEADER_LEN +
+                                image_count * FPC_9200_IMAGE_SIZE);
+
+  memcpy (header, FPC_9200_RAW_TEMPLATE_MAGIC, 4);
+  header[4] = FPC_9200_RAW_TEMPLATE_VERSION;
+  header[5] = FPC_9200_RAW_TEMPLATE_HEADER_LEN;
+  memcpy (header + 6, &width, sizeof (width));
+  memcpy (header + 8, &height, sizeof (height));
+  memcpy (header + 10, &count, sizeof (count));
+  memcpy (header + 12, &image_size, sizeof (image_size));
+
+  g_byte_array_append (out, header, sizeof (header));
+  g_byte_array_append (out, image_data, image_count * FPC_9200_IMAGE_SIZE);
+
+  return g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
+                                    out->data,
+                                    out->len,
+                                    1);
+}
+
+static gboolean
+fpc9200_raw_template_parse (const guint8  *data,
+                            gsize          len,
+                            guint         *template_count,
+                            const guint8 **template_data,
+                            GError       **error)
+{
+  guint16 width;
+  guint16 height;
+  guint16 count;
+  guint32 image_size;
+
+  if (len == FPC_9200_IMAGE_SIZE)
+    {
+      *template_count = 1;
+      *template_data = data;
+      return TRUE;
+    }
+
+  if (len < FPC_9200_RAW_TEMPLATE_HEADER_LEN ||
+      memcmp (data, FPC_9200_RAW_TEMPLATE_MAGIC, 4) != 0)
+    {
+      g_set_error (error,
+                   G_IO_ERROR,
+                   G_IO_ERROR_INVALID_DATA,
+                   "Invalid 10a5:9200 RAW template length %zu",
+                   len);
+      return FALSE;
+    }
+
+  if (data[4] != FPC_9200_RAW_TEMPLATE_VERSION ||
+      data[5] != FPC_9200_RAW_TEMPLATE_HEADER_LEN)
+    {
+      g_set_error (error,
+                   G_IO_ERROR,
+                   G_IO_ERROR_INVALID_DATA,
+                   "Unsupported 10a5:9200 RAW template version/header %u/%u",
+                   data[4], data[5]);
+      return FALSE;
+    }
+
+  memcpy (&width, data + 6, sizeof (width));
+  memcpy (&height, data + 8, sizeof (height));
+  memcpy (&count, data + 10, sizeof (count));
+  memcpy (&image_size, data + 12, sizeof (image_size));
+
+  width = GUINT16_FROM_LE (width);
+  height = GUINT16_FROM_LE (height);
+  count = GUINT16_FROM_LE (count);
+  image_size = GUINT32_FROM_LE (image_size);
+
+  if (width != 112 ||
+      height != 88 ||
+      count == 0 ||
+      image_size != FPC_9200_IMAGE_SIZE ||
+      len != FPC_9200_RAW_TEMPLATE_HEADER_LEN + count * FPC_9200_IMAGE_SIZE)
+    {
+      g_set_error (error,
+                   G_IO_ERROR,
+                   G_IO_ERROR_INVALID_DATA,
+                   "Invalid 10a5:9200 RAW template metadata width=%u height=%u count=%u size=%u len=%zu",
+                   width, height, count, image_size, len);
+      return FALSE;
+    }
+
+  *template_count = count;
+  *template_data = data + FPC_9200_RAW_TEMPLATE_HEADER_LEN;
+  return TRUE;
+}
+
+static void
+fpc9200_multisample_reset (FpiDeviceFpcMoc *self)
+{
+  if (!self->multisample_buf)
+    self->multisample_buf = g_byte_array_new ();
+  g_byte_array_set_size (self->multisample_buf, 0);
+  self->multisample_count = 0;
+}
+
+static void
+fpc9200_multisample_add (FpiDeviceFpcMoc *self, GError **error)
+{
+  const guint8 *image_data;
+  gsize image_len = 0;
+
+  image_data = fpc9200_capture_image_data (self, &image_len, error);
+  if (!image_data)
+    return;
+
+  if (image_len != FPC_9200_IMAGE_SIZE)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                   "10a5:9200 image size mismatch: %zu != %u",
+                   image_len, FPC_9200_IMAGE_SIZE);
+      return;
+    }
+
+  g_byte_array_append (self->multisample_buf, image_data, image_len);
+  self->multisample_count++;
+  fp_dbg ("10a5:9200 multisample: added frame %d (%zu bytes)",
+          self->multisample_count, image_len);
+}
+
+static gboolean
+fpc9200_multisample_fuse (FpiDeviceFpcMoc *self, FpPrint *print,
+                          GError **error)
+{
+  const guint img_size = FPC_9200_IMAGE_SIZE;
+
+  if (self->multisample_count == 0)
+    {
+      g_set_error (error,
+                   G_IO_ERROR,
+                   G_IO_ERROR_INVALID_DATA,
+                   "No 10a5:9200 RAW samples captured");
+      return FALSE;
+    }
+
+  if (self->multisample_buf->len != self->multisample_count * img_size)
+    {
+      g_set_error (error,
+                   G_IO_ERROR,
+                   G_IO_ERROR_INVALID_DATA,
+                   "10a5:9200 RAW sample buffer size mismatch: %u != %u",
+                   self->multisample_buf->len,
+                   self->multisample_count * img_size);
+      return FALSE;
+    }
+
+  fpi_print_set_type (print, FPI_PRINT_RAW);
+  g_object_set (print, "fpi-data",
+                fpc9200_raw_template_variant_new (self->multisample_buf->data,
+                                                  self->multisample_count),
+                NULL);
+
+  fp_info ("10a5:9200 saved RAW template set with %d sample(s)",
+           self->multisample_count);
+
+  return TRUE;
+}
+
+static gint
+fpc9200_raw_match_score (const guint8 *templ,
+                         const guint8 *probe,
+                         guint         width,
+                         guint         height,
+                         gint         *best_dx,
+                         gint         *best_dy,
+                         gint         *raw_score)
+{
+  gint best = G_MININT;
+  gint raw_best = G_MININT;
+
+  if (best_dx)
+    *best_dx = 0;
+  if (best_dy)
+    *best_dy = 0;
+  if (raw_score)
+    *raw_score = 0;
+
+  for (gint dy = -FPC_9200_RAW_SEARCH_RADIUS; dy <= FPC_9200_RAW_SEARCH_RADIUS; dy++)
+    {
+      for (gint dx = -FPC_9200_RAW_SEARCH_RADIUS; dx <= FPC_9200_RAW_SEARCH_RADIUS; dx++)
+        {
+          gint64 sum_a = 0, sum_b = 0;
+          gint64 sum_aa = 0, sum_bb = 0, sum_ab = 0;
+          gint n = 0;
+
+          for (guint y = 8; y < height - 8; y++)
+            {
+              gint yy = (gint) y + dy;
+
+              if (yy < 8 || yy >= (gint) height - 8)
+                continue;
+
+              for (guint x = 8; x < width - 8; x++)
+                {
+                  gint xx = (gint) x + dx;
+                  gint a;
+                  gint b;
+
+                  if (xx < 8 || xx >= (gint) width - 8)
+                    continue;
+
+                  a = templ[y * width + x];
+                  b = probe[yy * width + xx];
+                  sum_a += a;
+                  sum_b += b;
+                  sum_aa += a * a;
+                  sum_bb += b * b;
+                  sum_ab += a * b;
+                  n++;
+                }
+            }
+
+          if (n > 0)
+            {
+              gdouble cov = sum_ab - ((gdouble) sum_a * sum_b / n);
+              gdouble var_a = sum_aa - ((gdouble) sum_a * sum_a / n);
+              gdouble var_b = sum_bb - ((gdouble) sum_b * sum_b / n);
+
+              if (var_a > 1.0 && var_b > 1.0)
+                {
+                  gint raw = (gint) (1000.0 * cov / sqrt (var_a * var_b));
+                  gint offset = ABS (dx) + ABS (dy);
+                  gint score = raw - offset * FPC_9200_RAW_OFFSET_PENALTY;
+
+                  if (score > best)
+                    {
+                      best = score;
+                      raw_best = raw;
+                      if (best_dx)
+                        *best_dx = dx;
+                      if (best_dy)
+                        *best_dy = dy;
+                    }
+                }
+            }
+        }
+    }
+
+  if (raw_score)
+    *raw_score = raw_best == G_MININT ? 0 : raw_best;
+
+  return best == G_MININT ? 0 : best;
+}
+
+static void
+fpc_enroll_9200_end_capture_cb (FpiDeviceFpcMoc *self,
+                                void            *data,
+                                GError          *error)
+{
+  if (error)
+    {
+      fp_err ("%s error: %s", G_STRFUNC, error->message);
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  fp_dbg ("10a5:9200 enroll sample %d captured, saving to buffer",
+          self->enroll_stage + 1);
+
+  if (!self->capture_plain || self->capture_plain->len < FPC_9200_IMAGE_SIZE)
+    {
+      fp_err ("10a5:9200 no capture data for sample %d", self->enroll_stage + 1);
+      fpi_ssm_mark_failed (self->task_ssm,
+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+                                                     "No capture data"));
+      return;
+    }
+
+  fpi_ssm_next_state (self->task_ssm);
+}
+
+static void
+fpc_enroll_9200_set_s0_cb (FpiDeviceFpcMoc *self,
+                           void            *data,
+                           GError          *error)
+{
+  if (error)
+    {
+      fp_err ("%s error: %s", G_STRFUNC, error->message);
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  g_usleep (500000);
+  fpi_ssm_next_state (self->task_ssm);
+}
+
+static void
+fpc_enroll_9200_abort_cb (FpiDeviceFpcMoc *self,
+                          void            *data,
+                          GError          *error)
+{
+  if (error)
+    {
+      fp_warn ("10a5:9200 abort after sample %d failed: %s",
+               self->enroll_stage, error->message);
+    }
+  else
+    {
+      fp_dbg ("10a5:9200 abort after sample %d ok", self->enroll_stage);
+    }
+
+  g_usleep (500000);
+  fpi_ssm_jump_to_state (self->task_ssm, FPC_ENROLL_SET_S0);
+}
+
+static void
+fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
+                            void            *data,
+                            GError          *error)
+{
+  FpDevice *device = FP_DEVICE (self);
+  CommandData cmd_data = {0};
+
+  if (error)
+    {
+      fp_err ("%s error: %s", G_STRFUNC, error->message);
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  fpc9200_multisample_add (self, &error);
+  if (error)
+    {
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  self->enroll_stage++;
+  fpi_device_enroll_progress (device, self->enroll_stage, NULL, NULL);
+
+  if (self->enroll_stage < FPC_9200_ENROLL_SAMPLES)
+    {
+      fp_dbg ("10a5:9200 enroll: need more samples (%d/%d)",
+              self->enroll_stage, FPC_9200_ENROLL_SAMPLES);
+
+      cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE;
+      cmd_data.request = FPC_CMD_ABORT;
+      cmd_data.value = 0x1;
+      cmd_data.index = 0x0;
+      cmd_data.data = NULL;
+      cmd_data.data_len = 0;
+      cmd_data.callback = fpc_enroll_9200_abort_cb;
+
+      fpc_sensor_cmd (self, FALSE, &cmd_data);
+      return;
+    }
+
+  fp_dbg ("10a5:9200 enroll: all %d samples captured, fusing...",
+          FPC_9200_ENROLL_SAMPLES);
+  fpi_ssm_next_state (self->task_ssm);
+}
+
+static void
+fpc_enroll_9200_fuse_cb (FpiDeviceFpcMoc *self,
+                         void            *data,
+                         GError          *error)
+{
+  FpPrint *print = NULL;
+  FpDevice *device = FP_DEVICE (self);
+
+  if (error)
+    {
+      fp_err ("%s error: %s", G_STRFUNC, error->message);
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  fpi_device_get_enroll_data (device, &print);
+
+  if (!fpc9200_multisample_fuse (self, print, &error))
+    {
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  fp_info ("10a5:9200 fused template from %d samples, enroll completed",
+           FPC_9200_ENROLL_SAMPLES);
+  fpi_ssm_mark_completed (self->task_ssm);
+}
+
+static void
 fpc_enroll_sm_run_state (FpiSsm *ssm, FpDevice *device)
 {
   FpiDeviceFpcMoc *self = FPI_DEVICE_FPCMOC (device);
@@ -946,6 +2038,13 @@ fpc_enroll_sm_run_state (FpiSsm *ssm, FpDevice *device)
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case FPC_ENROLL_ENUM:
+      if (fpc_is_9200 (device))
+        {
+          fp_dbg ("Skipping initial ENUM for 10a5:9200 enroll");
+          fpi_ssm_next_state (ssm);
+          break;
+        }
+
       {
         FPC_FID_DATA pquery_data = {0};
         gsize query_data_len = 0;
@@ -971,6 +2070,13 @@ fpc_enroll_sm_run_state (FpiSsm *ssm, FpDevice *device)
       break;
 
     case FPC_ENROLL_CREATE:
+      if (fpc_is_9200 (device))
+        {
+          fp_dbg ("Skipping legacy BEGIN_ENROL for 10a5:9200 enroll");
+          fpi_ssm_next_state (ssm);
+          break;
+        }
+
       {
         recv_data_len = sizeof (FPC_BEGIN_ENROL);
         cmd_data.cmdtype = FPC_CMDTYPE_FROM_DEVICE;
@@ -985,9 +2091,51 @@ fpc_enroll_sm_run_state (FpiSsm *ssm, FpDevice *device)
       }
       break;
 
+    case FPC_ENROLL_SET_S0:
+      {
+        fp_dbg ("Forcing host power state S0 before enroll ARM");
+
+        cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE;
+        cmd_data.request = FPC_CMD_INDICATE_S_STATE;
+        cmd_data.value = FPC_HOST_MS_S0;
+        cmd_data.index = 0x0;
+        cmd_data.data = NULL;
+        cmd_data.data_len = 0;
+        cmd_data.callback = fpc_enroll_9200_set_s0_cb;
+
+        fpc_sensor_cmd (self, FALSE, &cmd_data);
+      }
+      break;
+
+    case FPC_ENROLL_REFRESH_SENSOR:
+      if (fpc_is_9200 (device))
+        {
+          fp_dbg ("Refreshing sensor for 10a5:9200 enroll");
+          cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE_EVTDATA;
+          cmd_data.request = FPC_CMD_REFRESH_SENSOR;
+          cmd_data.value = 0x0;
+          cmd_data.index = 0x0;
+          cmd_data.data = NULL;
+          cmd_data.data_len = 0;
+          cmd_data.callback = fpc_evt_cb;
+
+          fpc_sensor_cmd (self, FALSE, &cmd_data);
+          break;
+        }
+
+      fpi_ssm_next_state (ssm);
+      break;
+
     case FPC_ENROLL_CAPTURE:
       {
-        guint32 capture_id = FPC_CAPTUREID_RESERVED;
+        guint32 capture_id = fpc_is_9200 (device) ? g_random_int () : FPC_CAPTUREID_RESERVED;
+
+        if (fpc_is_9200 (device))
+          {
+            fp_dbg ("Using random capture id 0x%08x for 10a5:9200 enroll ARM",
+                    capture_id);
+          }
+
         fpi_device_report_finger_status_changes (device,
                                                  FP_FINGER_STATUS_NEEDED,
                                                  FP_FINGER_STATUS_NONE);
@@ -1018,6 +2166,23 @@ fpc_enroll_sm_run_state (FpiSsm *ssm, FpDevice *device)
       break;
 
     case FPC_ENROLL_UPDATE:
+      if (fpc_is_9200 (device))
+        {
+          recv_data_len = 28;
+          fp_dbg ("Reading KPI for 10a5:9200 enroll sample");
+
+          cmd_data.cmdtype = FPC_CMDTYPE_FROM_DEVICE;
+          cmd_data.request = FPC_CMD_GET_KPI;
+          cmd_data.value = 0x0;
+          cmd_data.index = 0x0;
+          cmd_data.data = NULL;
+          cmd_data.data_len = recv_data_len;
+          cmd_data.callback = fpc_enroll_9200_kpi_cb;
+
+          fpc_sensor_cmd (self, FALSE, &cmd_data);
+          break;
+        }
+
       {
         recv_data_len = sizeof (FPC_ENROL);
         cmd_data.cmdtype = FPC_CMDTYPE_FROM_DEVICE;
@@ -1032,7 +2197,42 @@ fpc_enroll_sm_run_state (FpiSsm *ssm, FpDevice *device)
       }
       break;
 
+    case FPC_ENROLL_END_CAPTURE:
+      if (fpc_is_9200 (device))
+        {
+          fp_dbg ("Ending 10a5:9200 enroll capture sample");
+
+          cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE;
+          cmd_data.request = FPC_CMD_END_CAPTURE;
+          cmd_data.value = 0x0;
+          cmd_data.index = 0x0;
+          cmd_data.data = NULL;
+          cmd_data.data_len = 0;
+          cmd_data.callback = fpc_enroll_9200_end_capture_cb;
+
+          fpc_sensor_cmd (self, FALSE, &cmd_data);
+          break;
+        }
+
+      fpi_ssm_next_state (ssm);
+      break;
+
+    case FPC_ENROLL_COLLECT:
+      if (fpc_is_9200 (device))
+        {
+          fpc_enroll_9200_collect_cb (self, NULL, NULL);
+          break;
+        }
+      fpi_ssm_next_state (ssm);
+      break;
+
     case FPC_ENROLL_COMPLETE:
+      if (fpc_is_9200 (device))
+        {
+          fpc_enroll_9200_fuse_cb (self, NULL, NULL);
+          break;
+        }
+
       {
         recv_data_len = sizeof (FPC_END_ENROL);
         cmd_data.cmdtype = FPC_CMDTYPE_FROM_DEVICE;
@@ -1282,6 +2482,145 @@ fpc_verify_cb (FpiDeviceFpcMoc *self,
 }
 
 static void
+fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
+                             void            *data,
+                             GError          *error)
+{
+  FpDevice *device = FP_DEVICE (self);
+  FpiDeviceAction current_action;
+  FpPrint *template = NULL;
+  FpPrint *scanned = NULL;
+  g_autoptr(GVariant) fpi_data = NULL;
+  const guint8 *templ_data = NULL;
+  const guint8 *templ_images = NULL;
+  gsize templ_len = 0;
+  guint templ_count = 0;
+  const guint8 *probe_data = NULL;
+  gsize probe_len = 0;
+  gint best_score = G_MININT;
+  gint best_raw_score = 0;
+  gint best_dx = 0;
+  gint best_dy = 0;
+  guint best_index = 0;
+  const guint width = 112;
+  const guint height = 88;
+  FpiMatchResult result = FPI_MATCH_FAIL;
+
+  if (error)
+    {
+      fp_err ("%s error: %s", G_STRFUNC, error->message);
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  current_action = fpi_device_get_current_action (device);
+
+  /* Get stored template (enrolled RAW print) */
+  if (current_action == FPI_DEVICE_ACTION_VERIFY)
+    {
+      fpi_device_get_verify_data (device, &template);
+    }
+  else
+    {
+      /* For identify, we'd need to iterate templates; for now only verify */
+      fp_dbg ("Identify not yet supported for 10a5:9200 RAW path");
+      fpi_device_identify_report (device, NULL, NULL, NULL);
+      fpi_ssm_mark_completed (self->task_ssm);
+      return;
+    }
+
+  g_object_get (template, "fpi-data", &fpi_data, NULL);
+  if (fpi_data)
+    {
+      templ_data = g_variant_get_fixed_array (fpi_data, &templ_len, 1);
+    }
+
+  if (!templ_data ||
+      !fpc9200_raw_template_parse (templ_data, templ_len,
+                                   &templ_count, &templ_images, &error))
+    {
+      fpi_ssm_mark_failed (self->task_ssm,
+                           error ? error :
+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+                                                     "Invalid RAW template data"));
+      return;
+    }
+
+  /* Get probe image from current capture */
+  probe_data = fpc9200_capture_image_data (self, &probe_len, &error);
+  if (!probe_data)
+    {
+      if (error)
+        fpi_ssm_mark_failed (self->task_ssm, error);
+      else
+        fpi_ssm_mark_failed (self->task_ssm,
+                             fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+                                                       "Failed to get probe image data"));
+      return;
+    }
+
+  if (probe_len != width * height)
+    {
+      fp_err ("Probe size mismatch: probe=%zu expected=%u",
+              probe_len, width * height);
+      fpi_ssm_mark_failed (self->task_ssm,
+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+                                                     "Image size mismatch"));
+      return;
+    }
+
+  for (guint i = 0; i < templ_count; i++)
+    {
+      gint score;
+      gint raw_score = 0;
+      gint dx = 0;
+      gint dy = 0;
+      const guint8 *candidate = templ_images + i * FPC_9200_IMAGE_SIZE;
+
+      score = fpc9200_raw_match_score (candidate, probe_data, width, height,
+                                       &dx, &dy, &raw_score);
+
+      fp_dbg ("10a5:9200 RAW template[%u/%u] score=%d raw=%d offset=%d,%d",
+              i + 1, templ_count, score, raw_score, dx, dy);
+
+      if (score > best_score)
+        {
+          best_score = score;
+          best_raw_score = raw_score;
+          best_dx = dx;
+          best_dy = dy;
+          best_index = i;
+        }
+    }
+
+  if (best_score == G_MININT)
+    best_score = 0;
+
+  /* Log score for threshold calibration */
+  fp_info ("10a5:9200 RAW match score: %d raw=%d (threshold %d, template %u/%u, offset %d,%d, radius %d, penalty %d)",
+           best_score,
+           best_raw_score,
+           FPC_9200_RAW_MATCH_THRESHOLD,
+           best_index + 1,
+           templ_count,
+           best_dx,
+           best_dy,
+           FPC_9200_RAW_SEARCH_RADIUS,
+           FPC_9200_RAW_OFFSET_PENALTY);
+
+  if (best_score >= FPC_9200_RAW_MATCH_THRESHOLD)
+    result = FPI_MATCH_SUCCESS;
+
+  scanned = fp_print_new (device);
+  fpi_print_set_type (scanned, FPI_PRINT_RAW);
+  g_object_set (scanned, "fpi-data",
+                fpc9200_raw_template_variant_new (probe_data, 1), NULL);
+
+  fpi_device_verify_report (device, result, scanned, NULL);
+  fpi_ssm_mark_completed (self->task_ssm);
+}
+
+static void
 fpc_verify_sm_run_state (FpiSsm *ssm, FpDevice *device)
 {
   FpiDeviceFpcMoc *self = FPI_DEVICE_FPCMOC (device);
@@ -1289,9 +2628,49 @@ fpc_verify_sm_run_state (FpiSsm *ssm, FpDevice *device)
 
   switch (fpi_ssm_get_cur_state (ssm))
     {
+    case FPC_VERIFY_SET_S0:
+      {
+        fp_dbg ("Forcing host power state S0 before verify ARM");
+
+        cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE;
+        cmd_data.request = FPC_CMD_INDICATE_S_STATE;
+        cmd_data.value = FPC_HOST_MS_S0;
+        cmd_data.index = 0x0;
+        cmd_data.data = NULL;
+        cmd_data.data_len = 0;
+        cmd_data.callback = fpc_next_state_cb;
+
+        fpc_sensor_cmd (self, FALSE, &cmd_data);
+      }
+      break;
+
+    case FPC_VERIFY_REFRESH_SENSOR:
+      if (fpc_is_9200 (device))
+        {
+          fp_dbg ("Refreshing sensor for 10a5:9200 verify");
+          cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE_EVTDATA;
+          cmd_data.request = FPC_CMD_REFRESH_SENSOR;
+          cmd_data.value = 0x0;
+          cmd_data.index = 0x0;
+          cmd_data.data = NULL;
+          cmd_data.data_len = 0;
+          cmd_data.callback = fpc_evt_cb;
+
+          fpc_sensor_cmd (self, FALSE, &cmd_data);
+          break;
+        }
+
+      fpi_ssm_next_state (ssm);
+      break;
+
     case FPC_VERIFY_CAPTURE:
       {
-        guint32 capture_id = FPC_CAPTUREID_RESERVED;
+        guint32 capture_id = fpc_is_9200 (device) ? g_random_int () : FPC_CAPTUREID_RESERVED;
+
+        if (fpc_is_9200 (device))
+          fp_dbg ("Using random capture id 0x%08x for 10a5:9200 verify ARM",
+                  capture_id);
+
         fpi_device_report_finger_status_changes (device,
                                                  FP_FINGER_STATUS_NEEDED,
                                                  FP_FINGER_STATUS_NONE);
@@ -1322,6 +2701,15 @@ fpc_verify_sm_run_state (FpiSsm *ssm, FpDevice *device)
       break;
 
     case FPC_VERIFY_IDENTIFY:
+      if (fpc_is_9200 (device))
+        {
+          /* For 9200, capture data is already in self->capture_plain from GET_IMG drain.
+           * Directly invoke RAW match callback (simulating command completion). */
+          fp_dbg ("10a5:9200 verify: invoking RAW match on captured image");
+          fpc9200_verify_raw_match_cb (self, NULL, NULL);
+          break;
+        }
+
       {
         gsize recv_data_len = sizeof (FPC_IDENTIFY);
         cmd_data.cmdtype = FPC_CMDTYPE_FROM_DEVICE;
@@ -1538,7 +2926,28 @@ fpc_init_sm_run_state (FpiSsm *ssm, FpDevice *device)
 
   switch (fpi_ssm_get_cur_state (ssm))
     {
+    case FPC_INIT_SET_S0:
+      if (!fpc_is_9200 (device))
+        {
+          fpi_ssm_next_state (ssm);
+          break;
+        }
+
+      cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE;
+      cmd_data.request = FPC_CMD_INDICATE_S_STATE;
+      cmd_data.value = FPC_HOST_MS_S0;
+      cmd_data.index = 0x0;
+      cmd_data.data = NULL;
+      cmd_data.data_len = 0;
+      cmd_data.callback = fpc_next_state_cb;
+
+      fpc_sensor_cmd (self, FALSE, &cmd_data);
+      break;
+
     case FPC_INIT:
+      if (fpc_is_9200 (device))
+        session_id = 0x0f4b1e32;
+
       cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE_EVTDATA;
       cmd_data.request = FPC_CMD_INIT;
       cmd_data.value = 0x1;
@@ -1548,6 +2957,26 @@ fpc_init_sm_run_state (FpiSsm *ssm, FpDevice *device)
       cmd_data.callback = fpc_evt_cb;
 
       fpc_sensor_cmd (self, FALSE, &cmd_data);
+      break;
+
+    case FPC_INIT_TLS:
+      if (!fpc_is_9200 (device))
+        {
+          fpi_ssm_next_state (ssm);
+          break;
+        }
+
+      {
+        g_autoptr(GError) error = NULL;
+
+        if (!fpc9200_tls_init_sync (self, &error))
+          {
+            fpi_ssm_mark_failed (ssm, g_steal_pointer (&error));
+            break;
+          }
+
+        fpi_ssm_next_state (ssm);
+      }
       break;
 
     case FPC_INIT_LOAD_DB:
@@ -1635,6 +3064,18 @@ fpc_dev_probe (FpDevice *device)
     }
 
   product_id = g_usb_device_get_pid (usb_dev);
+  self->ep_in = fpc_get_ep_in (device);
+  fp_dbg ("Using bulk IN endpoint 0x%02x for product 0x%04x",
+          self->ep_in, product_id);
+  if (product_id == 0x9200)
+    {
+      fp_dbg ("Disabling identify duplicate check path for 10a5:9200");
+      fpi_device_update_features (device,
+                                  FP_DEVICE_FEATURE_DUPLICATES_CHECK |
+                                  FP_DEVICE_FEATURE_IDENTIFY,
+                                  0);
+    }
+
   /* Reserved for customer enroll scheme */
   self->max_immobile_stage = 0;   /* By default is not customer enrollment */
   switch (product_id)
@@ -1649,6 +3090,10 @@ fpc_dev_probe (FpDevice *device)
     case 0x9544:
     case 0xC844:
       self->max_enroll_stage = MAX_ENROLL_SAMPLES;
+      break;
+
+    case 0x9200:
+      self->max_enroll_stage = FPC_9200_ENROLL_SAMPLES;
       break;
 
     default:
@@ -1670,6 +3115,9 @@ fpc_dev_open (FpDevice *device)
   GError *error = NULL;
 
   fp_dbg ("%s enter -->", G_STRFUNC);
+  self->ep_in = fpc_get_ep_in (device);
+  fp_dbg ("Using bulk IN endpoint 0x%02x", self->ep_in);
+
   if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
     {
       fpi_device_open_complete (FP_DEVICE (self), error);
@@ -1696,6 +3144,10 @@ fpc_dev_close (FpDevice *device)
 
   fp_dbg ("%s enter -->", G_STRFUNC);
   g_clear_pointer (&self->dbid, g_free);
+  g_clear_pointer (&self->capture_plain, g_byte_array_unref);
+  g_clear_pointer (&self->multisample_buf, g_byte_array_unref);
+  self->multisample_count = 0;
+  fpc9200_tls_clear (self);
   g_cancellable_cancel (self->interrupt_cancellable);
   g_clear_object (&self->interrupt_cancellable);
   fpc_dev_release_interface (self, NULL);
@@ -1724,6 +3176,7 @@ fpc_dev_enroll (FpDevice *device)
 
   self->enroll_stage = 0;
   self->immobile_stage = 0;
+  fpc9200_multisample_reset (self);
   self->task_ssm = fpi_ssm_new_full (device, fpc_enroll_sm_run_state,
                                      FPC_ENROLL_NUM_STATES,
                                      FPC_ENROLL_DICARD,
@@ -1879,6 +3332,7 @@ static void
 fpi_device_fpcmoc_init (FpiDeviceFpcMoc *self)
 {
   fp_dbg ("%s enter -->", G_STRFUNC);
+  self->ep_in = EP_IN_DEFAULT;
   G_DEBUG_HERE ();
 }
 
