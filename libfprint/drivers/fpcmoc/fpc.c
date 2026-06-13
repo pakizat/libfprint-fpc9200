@@ -36,6 +36,7 @@
 #define FPC_9200_RAW_MATCH_THRESHOLD (500)
 #define FPC_9200_RAW_SEARCH_RADIUS (24)
 #define FPC_9200_RAW_OFFSET_PENALTY (7)
+#define FPC_9200_RAW_EDGE_MARGIN (8)
 #define FPC_9200_RAW_TEMPLATE_MAGIC "F9RM"
 #define FPC_9200_RAW_TEMPLATE_VERSION 1
 #define FPC_9200_RAW_TEMPLATE_HEADER_LEN 16
@@ -1832,20 +1833,22 @@ fpc9200_raw_match_score (const guint8 *templ,
           gint64 sum_aa = 0, sum_bb = 0, sum_ab = 0;
           gint n = 0;
 
-          for (guint y = 8; y < height - 8; y++)
+          for (guint y = FPC_9200_RAW_EDGE_MARGIN; y < height - FPC_9200_RAW_EDGE_MARGIN; y++)
             {
               gint yy = (gint) y + dy;
 
-              if (yy < 8 || yy >= (gint) height - 8)
+              if (yy < FPC_9200_RAW_EDGE_MARGIN ||
+                  yy >= (gint) height - FPC_9200_RAW_EDGE_MARGIN)
                 continue;
 
-              for (guint x = 8; x < width - 8; x++)
+              for (guint x = FPC_9200_RAW_EDGE_MARGIN; x < width - FPC_9200_RAW_EDGE_MARGIN; x++)
                 {
                   gint xx = (gint) x + dx;
                   gint a;
                   gint b;
 
-                  if (xx < 8 || xx >= (gint) width - 8)
+                  if (xx < FPC_9200_RAW_EDGE_MARGIN ||
+                      xx >= (gint) width - FPC_9200_RAW_EDGE_MARGIN)
                     continue;
 
                   a = templ[y * width + x];
@@ -1889,6 +1892,64 @@ fpc9200_raw_match_score (const guint8 *templ,
     *raw_score = raw_best == G_MININT ? 0 : raw_best;
 
   return best == G_MININT ? 0 : best;
+}
+
+static gint
+fpc9200_raw_region_score (const guint8 *templ,
+                          const guint8 *probe,
+                          guint         width,
+                          guint         height,
+                          guint         x0,
+                          guint         y0,
+                          guint         x1,
+                          guint         y1,
+                          gint          dx,
+                          gint          dy)
+{
+  gint64 sum_a = 0, sum_b = 0;
+  gint64 sum_aa = 0, sum_bb = 0, sum_ab = 0;
+  gint n = 0;
+
+  for (guint y = y0; y < y1; y++)
+    {
+      gint yy = (gint) y + dy;
+
+      if (yy < FPC_9200_RAW_EDGE_MARGIN ||
+          yy >= (gint) height - FPC_9200_RAW_EDGE_MARGIN)
+        continue;
+
+      for (guint x = x0; x < x1; x++)
+        {
+          gint xx = (gint) x + dx;
+          gint a;
+          gint b;
+
+          if (xx < FPC_9200_RAW_EDGE_MARGIN ||
+              xx >= (gint) width - FPC_9200_RAW_EDGE_MARGIN)
+            continue;
+
+          a = templ[y * width + x];
+          b = probe[yy * width + xx];
+          sum_a += a;
+          sum_b += b;
+          sum_aa += a * a;
+          sum_bb += b * b;
+          sum_ab += a * b;
+          n++;
+        }
+    }
+
+  if (n < 100)
+    return 0;
+
+  gdouble cov = sum_ab - ((gdouble) sum_a * sum_b / n);
+  gdouble var_a = sum_aa - ((gdouble) sum_a * sum_a / n);
+  gdouble var_b = sum_bb - ((gdouble) sum_b * sum_b / n);
+
+  if (var_a <= 1.0 || var_b <= 1.0)
+    return 0;
+
+  return (gint) (1000.0 * cov / sqrt (var_a * var_b));
 }
 
 static void
@@ -2499,6 +2560,7 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
   gsize probe_len = 0;
   gint best_score = G_MININT;
   gint best_raw_score = 0;
+  gint best_center_score = 0;
   gint best_dx = 0;
   gint best_dy = 0;
   guint best_index = 0;
@@ -2573,20 +2635,26 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
     {
       gint score;
       gint raw_score = 0;
+      gint center_score = 0;
       gint dx = 0;
       gint dy = 0;
       const guint8 *candidate = templ_images + i * FPC_9200_IMAGE_SIZE;
 
       score = fpc9200_raw_match_score (candidate, probe_data, width, height,
                                        &dx, &dy, &raw_score);
+      center_score = fpc9200_raw_region_score (candidate, probe_data, width, height,
+                                               width / 4, height / 4,
+                                               (width * 3) / 4, (height * 3) / 4,
+                                               dx, dy);
 
-      fp_dbg ("10a5:9200 RAW template[%u/%u] score=%d raw=%d offset=%d,%d",
-              i + 1, templ_count, score, raw_score, dx, dy);
+      fp_dbg ("10a5:9200 RAW template[%u/%u] score=%d raw=%d center=%d offset=%d,%d",
+              i + 1, templ_count, score, raw_score, center_score, dx, dy);
 
       if (score > best_score)
         {
           best_score = score;
           best_raw_score = raw_score;
+          best_center_score = center_score;
           best_dx = dx;
           best_dy = dy;
           best_index = i;
@@ -2597,9 +2665,10 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
     best_score = 0;
 
   /* Log score for threshold calibration */
-  fp_info ("10a5:9200 RAW match score: %d raw=%d (threshold %d, template %u/%u, offset %d,%d, radius %d, penalty %d)",
+  fp_info ("10a5:9200 RAW match score: %d raw=%d center=%d (threshold %d, template %u/%u, offset %d,%d, radius %d, penalty %d)",
            best_score,
            best_raw_score,
+           best_center_score,
            FPC_9200_RAW_MATCH_THRESHOLD,
            best_index + 1,
            templ_count,
