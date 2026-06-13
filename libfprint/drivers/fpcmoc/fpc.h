@@ -61,8 +61,29 @@
 #define FPC_9200_RAW_SEARCH_RADIUS (24)       /* displacement search window ±24px */
 #define FPC_9200_RAW_OFFSET_PENALTY (7)       /* penalty per pixel offset */
 #define FPC_9200_RAW_EDGE_MARGIN (8)          /* ignore edge pixels in NCC */
-#define FPC_9200_RAW_MATCH_THRESHOLD (200)    /* minimum NCC-based score to match */
-#define FPC_9200_RAW_CENTER_THRESHOLD (350)   /* minimum center-region score to match */
+#define FPC_9200_RAW_MATCH_THRESHOLD (200)    /* legacy score threshold, kept for logs */
+#define FPC_9200_RAW_CENTER_THRESHOLD (350)   /* legacy center threshold, kept for logs */
+#define FPC_9200_RAW_ACCEPT_SCORE (430)
+#define FPC_9200_RAW_ACCEPT_RAW (430)
+#define FPC_9200_RAW_ACCEPT_CENTER (350)
+#define FPC_9200_RAW_ACCEPT_EDGE (220)
+#define FPC_9200_RAW_ACCEPT_BLOCK_MEAN (420)
+#define FPC_9200_RAW_ACCEPT_BLOCK_GOOD (10)
+#define FPC_9200_RAW_ACCEPT_GAP (60)
+#define FPC_9200_RAW_CLEAR_RAW (425)
+#define FPC_9200_RAW_CLEAR_CENTER (350)
+#define FPC_9200_RAW_CLEAR_EDGE (150)
+#define FPC_9200_RAW_CLEAR_BLOCK_MEAN (200)
+#define FPC_9200_RAW_MEDIUM_SCORE (260)
+#define FPC_9200_RAW_MEDIUM_RAW (350)
+#define FPC_9200_RAW_MEDIUM_CENTER (300)
+#define FPC_9200_RAW_MEDIUM_EDGE (120)
+#define FPC_9200_RAW_MEDIUM_BLOCK_MEAN (260)
+#define FPC_9200_RAW_MEDIUM_BLOCK_GOOD (7)
+#define FPC_9200_RAW_RETRY_SCORE (180)
+#define FPC_9200_RAW_RETRY_RAW (350)
+#define FPC_9200_RAW_RETRY_CENTER (300)
+#define FPC_9200_RAW_MIN_QUALITY_WEIGHT (0.65)
 #define FPC_9200_RAW_TEMPLATE_MAGIC "F9RM"    /* multi-template container format */
 #define FPC_9200_RAW_TEMPLATE_VERSION 1
 #define FPC_9200_RAW_TEMPLATE_HEADER_LEN 16

@@ -81,6 +81,32 @@ typedef struct
   gint bright_pct;
 } Fpc9200ImageQuality;
 
+typedef struct
+{
+  gint score;
+  gint raw_score;
+  gint center_score;
+  gint edge_score;
+  gint dx;
+  gint dy;
+  gint block_mean;
+  gint block_median;
+  gint block_min;
+  gint block_top4;
+  gint block_good_250;
+  gint block_good_350;
+  gint block_good_450;
+  gint score_gap;
+  gdouble quality_weight;
+} Fpc9200MatchFeatures;
+
+typedef enum
+{
+  FPC_9200_DECISION_REJECT,
+  FPC_9200_DECISION_RETRY,
+  FPC_9200_DECISION_ACCEPT,
+} Fpc9200Decision;
+
 G_DEFINE_TYPE (FpiDeviceFpcMoc, fpi_device_fpcmoc, FP_TYPE_DEVICE);
 
 typedef void (*SynCmdMsgCallback) (FpiDeviceFpcMoc *self,
@@ -2150,6 +2176,209 @@ fpc9200_raw_region_score (const guint8 *templ,
   return (gint) (1000.0 * cov / sqrt (var_a * var_b));
 }
 
+static gint
+fpc9200_gradient_mag (const guint8 *image,
+                      guint         width,
+                      guint         x,
+                      guint         y)
+{
+  gint gx = image[y * width + (x + 1)] - image[y * width + (x - 1)];
+  gint gy = image[(y + 1) * width + x] - image[(y - 1) * width + x];
+
+  return ABS (gx) + ABS (gy);
+}
+
+static gint
+fpc9200_raw_edge_score (const guint8 *templ,
+                        const guint8 *probe,
+                        guint         width,
+                        guint         height,
+                        gint          dx,
+                        gint          dy)
+{
+  gint64 sum_a = 0, sum_b = 0;
+  gint64 sum_aa = 0, sum_bb = 0, sum_ab = 0;
+  gint n = 0;
+
+  for (guint y = FPC_9200_RAW_EDGE_MARGIN + 1; y < height - FPC_9200_RAW_EDGE_MARGIN - 1; y++)
+    {
+      gint yy = (gint) y + dy;
+
+      if (yy < FPC_9200_RAW_EDGE_MARGIN + 1 ||
+          yy >= (gint) height - FPC_9200_RAW_EDGE_MARGIN - 1)
+        continue;
+
+      for (guint x = FPC_9200_RAW_EDGE_MARGIN + 1; x < width - FPC_9200_RAW_EDGE_MARGIN - 1; x++)
+        {
+          gint xx = (gint) x + dx;
+          gint a;
+          gint b;
+
+          if (xx < FPC_9200_RAW_EDGE_MARGIN + 1 ||
+              xx >= (gint) width - FPC_9200_RAW_EDGE_MARGIN - 1)
+            continue;
+
+          a = fpc9200_gradient_mag (templ, width, x, y);
+          b = fpc9200_gradient_mag (probe, width, xx, yy);
+          sum_a += a;
+          sum_b += b;
+          sum_aa += a * a;
+          sum_bb += b * b;
+          sum_ab += a * b;
+          n++;
+        }
+    }
+
+  if (n < 100)
+    return 0;
+
+  gdouble cov = sum_ab - ((gdouble) sum_a * sum_b / n);
+  gdouble var_a = sum_aa - ((gdouble) sum_a * sum_a / n);
+  gdouble var_b = sum_bb - ((gdouble) sum_b * sum_b / n);
+
+  if (var_a <= 1.0 || var_b <= 1.0)
+    return 0;
+
+  return (gint) (1000.0 * cov / sqrt (var_a * var_b));
+}
+
+static void
+fpc9200_sort_desc_16 (gint scores[16])
+{
+  for (guint i = 1; i < 16; i++)
+    {
+      gint key = scores[i];
+      gint j = i - 1;
+
+      while (j >= 0 && scores[j] < key)
+        {
+          scores[j + 1] = scores[j];
+          j--;
+        }
+
+      scores[j + 1] = key;
+    }
+}
+
+static void
+fpc9200_raw_block_features (const guint8        *templ,
+                            const guint8        *probe,
+                            guint                width,
+                            guint                height,
+                            gint                 dx,
+                            gint                 dy,
+                            Fpc9200MatchFeatures *features)
+{
+  gint scores[16] = {0};
+  gint sorted[16] = {0};
+  gint sum = 0;
+  guint count = 0;
+
+  for (guint by = 0; by < 4; by++)
+    {
+      for (guint bx = 0; bx < 4; bx++)
+        {
+          guint x0 = FPC_9200_RAW_EDGE_MARGIN + bx * 24;
+          guint x1 = FPC_9200_RAW_EDGE_MARGIN + (bx + 1) * 24;
+          guint y0 = FPC_9200_RAW_EDGE_MARGIN + by * 18;
+          guint y1 = FPC_9200_RAW_EDGE_MARGIN + (by + 1) * 18;
+          gint score = fpc9200_raw_region_score (templ, probe, width, height,
+                                                 x0, y0, x1, y1, dx, dy);
+
+          scores[count] = score;
+          sorted[count] = score;
+          sum += score;
+          count++;
+        }
+    }
+
+  fpc9200_sort_desc_16 (sorted);
+
+  features->block_mean = (gint) round ((gdouble) sum / 16.0);
+  features->block_median = (gint) round (((gdouble) sorted[7] + sorted[8]) / 2.0);
+  features->block_min = sorted[15];
+  features->block_top4 = (gint) round (((gdouble) sorted[0] + sorted[1] + sorted[2] + sorted[3]) / 4.0);
+  features->block_good_250 = 0;
+  features->block_good_350 = 0;
+  features->block_good_450 = 0;
+
+  for (guint i = 0; i < 16; i++)
+    {
+      if (scores[i] >= 250)
+        features->block_good_250++;
+      if (scores[i] >= 350)
+        features->block_good_350++;
+      if (scores[i] >= 450)
+        features->block_good_450++;
+    }
+}
+
+static Fpc9200Decision
+fpc9200_raw_decide_v2 (const Fpc9200MatchFeatures *f,
+                       const gchar               **reason)
+{
+  gboolean strong_global;
+  gboolean strong_blocks;
+  gboolean strong_edge;
+  gboolean clear_aligned;
+  gboolean medium_global;
+  gboolean medium_blocks;
+
+  if (f->quality_weight < FPC_9200_RAW_MIN_QUALITY_WEIGHT)
+    {
+      *reason = "low-quality";
+      return FPC_9200_DECISION_RETRY;
+    }
+
+  strong_global = f->score >= FPC_9200_RAW_ACCEPT_SCORE &&
+                  f->raw_score >= FPC_9200_RAW_ACCEPT_RAW &&
+                  f->center_score >= FPC_9200_RAW_ACCEPT_CENTER;
+  strong_blocks = f->block_mean >= FPC_9200_RAW_ACCEPT_BLOCK_MEAN &&
+                  f->block_good_250 >= FPC_9200_RAW_ACCEPT_BLOCK_GOOD;
+  strong_edge = f->edge_score >= FPC_9200_RAW_ACCEPT_EDGE;
+
+  if (strong_global && strong_blocks &&
+      (strong_edge || f->score_gap >= FPC_9200_RAW_ACCEPT_GAP))
+    {
+      *reason = "strong-global-block";
+      return FPC_9200_DECISION_ACCEPT;
+    }
+
+  clear_aligned = f->raw_score >= FPC_9200_RAW_CLEAR_RAW &&
+                  f->center_score >= FPC_9200_RAW_CLEAR_CENTER &&
+                  f->edge_score >= FPC_9200_RAW_CLEAR_EDGE &&
+                  f->block_mean >= FPC_9200_RAW_CLEAR_BLOCK_MEAN;
+
+  if (clear_aligned)
+    {
+      *reason = "clear-aligned";
+      return FPC_9200_DECISION_ACCEPT;
+    }
+
+  medium_global = f->score >= FPC_9200_RAW_MEDIUM_SCORE &&
+                  f->raw_score >= FPC_9200_RAW_MEDIUM_RAW &&
+                  f->center_score >= FPC_9200_RAW_MEDIUM_CENTER;
+  medium_blocks = f->block_mean >= FPC_9200_RAW_MEDIUM_BLOCK_MEAN &&
+                  f->block_good_250 >= FPC_9200_RAW_MEDIUM_BLOCK_GOOD;
+
+  if (medium_global && medium_blocks && f->edge_score >= FPC_9200_RAW_MEDIUM_EDGE)
+    {
+      *reason = "medium-match";
+      return FPC_9200_DECISION_RETRY;
+    }
+
+  if (f->score >= FPC_9200_RAW_RETRY_SCORE ||
+      f->center_score >= FPC_9200_RAW_RETRY_CENTER ||
+      f->raw_score >= FPC_9200_RAW_RETRY_RAW)
+    {
+      *reason = "ambiguous";
+      return FPC_9200_DECISION_RETRY;
+    }
+
+  *reason = "below-threshold";
+  return FPC_9200_DECISION_REJECT;
+}
+
 static void
 fpc_enroll_9200_end_capture_cb (FpiDeviceFpcMoc *self,
                                 void            *data,
@@ -2765,12 +2994,14 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
   gint best_score = G_MININT;
   gint best_raw_score = 0;
   gint best_center_score = 0;
-  gint best_weighted_score = G_MININT;
+  gint second_score = G_MININT;
   gint best_dx = 0;
   gint best_dy = 0;
   guint best_index = 0;
-  gdouble best_template_weight = 0.0;
   gdouble probe_quality_weight = 0.0;
+  Fpc9200MatchFeatures best_features = {0};
+  const gchar *decision_reason = "unset";
+  Fpc9200Decision decision = FPC_9200_DECISION_REJECT;
   const guint width = 112;
   const guint height = 88;
   Fpc9200ImageQuality probe_quality;
@@ -2847,27 +3078,39 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
            probe_quality.edge,
            probe_quality.dark_pct,
            probe_quality.bright_pct);
+  probe_quality_weight = fpc9200_quality_weight (&probe_quality);
 
   for (guint i = 0; i < templ_count; i++)
     {
-      gint score;
-      gint raw_score = 0;
-      gint center_score = 0;
-      gint dx = 0;
-      gint dy = 0;
+      Fpc9200MatchFeatures features = {0};
       const guint8 *candidate = templ_images + i * FPC_9200_IMAGE_SIZE;
       Fpc9200ImageQuality template_quality;
 
-      score = fpc9200_raw_match_score (candidate, probe_data, width, height,
-                                       &dx, &dy, &raw_score);
-      center_score = fpc9200_raw_region_score (candidate, probe_data, width, height,
-                                               width / 4, height / 4,
-                                               (width * 3) / 4, (height * 3) / 4,
-                                               dx, dy);
+      features.score = fpc9200_raw_match_score (candidate, probe_data, width, height,
+                                                &features.dx, &features.dy,
+                                                &features.raw_score);
+      features.center_score = fpc9200_raw_region_score (candidate, probe_data, width, height,
+                                                        width / 4, height / 4,
+                                                        (width * 3) / 4, (height * 3) / 4,
+                                                        features.dx, features.dy);
+      features.edge_score = fpc9200_raw_edge_score (candidate, probe_data, width, height,
+                                                    features.dx, features.dy);
+      fpc9200_raw_block_features (candidate, probe_data, width, height,
+                                  features.dx, features.dy, &features);
+      features.quality_weight = probe_quality_weight;
+
       template_quality = fpc9200_raw_image_quality (candidate, width, height);
 
-      fp_dbg ("10a5:9200 RAW template[%u/%u] score=%d raw=%d center=%d offset=%d,%d quality(mean=%d stddev=%d contrast=%d edge=%d dark=%d%% bright=%d%%)",
-              i + 1, templ_count, score, raw_score, center_score, dx, dy,
+      fp_dbg ("10a5:9200 RAW template[%u/%u] score=%d raw=%d center=%d edge=%d block_mean=%d block_good=%d offset=%d,%d quality(mean=%d stddev=%d contrast=%d edge=%d dark=%d%% bright=%d%%)",
+              i + 1, templ_count,
+              features.score,
+              features.raw_score,
+              features.center_score,
+              features.edge_score,
+              features.block_mean,
+              features.block_good_250,
+              features.dx,
+              features.dy,
               template_quality.mean,
               template_quality.stddev,
               template_quality.contrast,
@@ -2875,25 +3118,43 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
               template_quality.dark_pct,
               template_quality.bright_pct);
 
-      if (score > best_score)
+      if (features.score > best_score)
         {
-          best_score = score;
-          best_raw_score = raw_score;
-          best_center_score = center_score;
-          best_dx = dx;
-          best_dy = dy;
+          second_score = best_score;
+          best_features = features;
+          best_score = features.score;
+          best_raw_score = features.raw_score;
+          best_center_score = features.center_score;
+          best_dx = features.dx;
+          best_dy = features.dy;
           best_index = i;
+        }
+      else if (features.score > second_score)
+        {
+          second_score = features.score;
         }
     }
 
   if (best_score == G_MININT)
     best_score = 0;
+  if (second_score == G_MININT)
+    second_score = 0;
+  best_features.score_gap = best_score - second_score;
+  decision = fpc9200_raw_decide_v2 (&best_features, &decision_reason);
 
   /* Log score for threshold calibration */
-  fp_info ("10a5:9200 RAW match score: %d raw=%d center=%d (threshold %d, center-threshold %d, template %u/%u, offset %d,%d, radius %d, penalty %d)",
+  fp_info ("10a5:9200 RAW v2 decision=%s reason=%s score=%d raw=%d center=%d edge=%d block_mean=%d block_good=%d gap=%d quality=%.3f (legacy thresholds score=%d center=%d, template %u/%u, offset %d,%d, radius %d, penalty %d)",
+           decision == FPC_9200_DECISION_ACCEPT ? "ACCEPT" :
+           decision == FPC_9200_DECISION_RETRY ? "RETRY" : "REJECT",
+           decision_reason,
            best_score,
            best_raw_score,
            best_center_score,
+           best_features.edge_score,
+           best_features.block_mean,
+           best_features.block_good_250,
+           best_features.score_gap,
+           best_features.quality_weight,
            FPC_9200_RAW_MATCH_THRESHOLD,
            FPC_9200_RAW_CENTER_THRESHOLD,
            best_index + 1,
@@ -2903,11 +3164,7 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
            FPC_9200_RAW_SEARCH_RADIUS,
            FPC_9200_RAW_OFFSET_PENALTY);
 
-  /* Multi-sample matching: use OR logic to reduce false negatives.
-   * A low raw score can still be a match if the center correlation is high,
-   * especially for small 112x88 press-type sensors where finger placement varies. */
-  if (best_score >= FPC_9200_RAW_MATCH_THRESHOLD ||
-      best_center_score >= FPC_9200_RAW_CENTER_THRESHOLD)
+  if (decision == FPC_9200_DECISION_ACCEPT)
     result = FPI_MATCH_SUCCESS;
 
   scanned = fp_print_new (device);
