@@ -33,8 +33,6 @@
 #define EP_IN_DEFAULT (1 | FPI_USB_ENDPOINT_IN)
 #define EP_IN_FPC9200 (2 | FPI_USB_ENDPOINT_IN)
 #define EP_IN_MAX_BUF_SIZE (2048)
-#define FPC_9200_RAW_MATCH_THRESHOLD (200)
-#define FPC_9200_RAW_CENTER_THRESHOLD (350)
 #define FPC_9200_RAW_SEARCH_RADIUS (24)
 #define FPC_9200_RAW_OFFSET_PENALTY (7)
 #define FPC_9200_RAW_EDGE_MARGIN (8)
@@ -2170,6 +2168,8 @@ fpc_enroll_9200_abort_cb (FpiDeviceFpcMoc *self,
     }
 
   g_usleep (500000);
+  /* Jump back to SET_S0 to start next sample cycle: S0 → REFRESH → CAPTURE → GET_IMG */
+  self->do_cleanup = FALSE;
   fpi_ssm_jump_to_state (self->task_ssm, FPC_ENROLL_SET_S0);
 }
 
@@ -2198,11 +2198,23 @@ fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
   self->enroll_stage++;
   fpi_device_enroll_progress (device, self->enroll_stage, NULL, NULL);
 
+  /* Log position guidance for the user */
   if (self->enroll_stage < FPC_9200_ENROLL_SAMPLES)
     {
-      fp_dbg ("10a5:9200 enroll: need more samples (%d/%d)",
-              self->enroll_stage, FPC_9200_ENROLL_SAMPLES);
+      static const char *positions[] = {
+        "center",
+        "slightly higher (upper area)",
+        "slightly lower (lower area)",
+        "slightly left",
+        "slightly right"
+      };
+      fp_info ("10a5:9200 enroll: sample %d/%d captured, position: %s",
+              self->enroll_stage, FPC_9200_ENROLL_SAMPLES,
+              positions[self->enroll_stage % 5]);
+      fp_info ("10a5:9200 enroll: please lift finger and place again at %s position",
+              positions[(self->enroll_stage) % 5]);
 
+      /* Abort current session and restart for next sample */
       cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE;
       cmd_data.request = FPC_CMD_ABORT;
       cmd_data.value = 0x1;
@@ -2215,7 +2227,7 @@ fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
       return;
     }
 
-  fp_dbg ("10a5:9200 enroll: all %d samples captured, fusing...",
+  fp_info ("10a5:9200 enroll: all %d samples captured, fusing multi-position template...",
           FPC_9200_ENROLL_SAMPLES);
   fpi_ssm_next_state (self->task_ssm);
 }
@@ -2243,7 +2255,7 @@ fpc_enroll_9200_fuse_cb (FpiDeviceFpcMoc *self,
       return;
     }
 
-  fp_info ("10a5:9200 fused template from %d samples, enroll completed",
+  fp_info ("10a5:9200 fused multi-position template from %d samples (center + 4 directions), enroll completed",
            FPC_9200_ENROLL_SAMPLES);
   fpi_ssm_mark_completed (self->task_ssm);
 }

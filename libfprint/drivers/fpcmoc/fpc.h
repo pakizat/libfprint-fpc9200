@@ -55,8 +55,11 @@
 #define FPC_EVT_IMG (0x08)
 #define FPC_EVT_REFRESH_SENSOR (0x20)
 #define FPC_EVT_FID_DATA (0x31)
-#define FPC_9200_ENROLL_SAMPLES (1)
+#define FPC_9200_ENROLL_SAMPLES (5)
 #define FPC_9200_IMAGE_SIZE (112 * 88)
+/* 9200 RAW matching thresholds — temporary, will be calibrated after data collection */
+#define FPC_9200_RAW_MATCH_THRESHOLD (200)
+#define FPC_9200_RAW_CENTER_THRESHOLD (350)
 #define FPC_DB_ID_LEN (16)
 #define FPC_IDENTITY_TYPE_WILDCARD (0x1)
 #define FPC_IDENTITY_TYPE_RESERVED (0x3)
