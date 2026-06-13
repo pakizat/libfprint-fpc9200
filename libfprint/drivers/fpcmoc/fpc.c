@@ -41,6 +41,7 @@
 #define FPC_9200_RAW_TEMPLATE_MAGIC "F9RM"
 #define FPC_9200_RAW_TEMPLATE_VERSION 1
 #define FPC_9200_RAW_TEMPLATE_HEADER_LEN 16
+#define FPC_9200_RAW_TEMPLATE_MAX_COUNT 5
 
 static const guint8 fpc9200_default_psk[] = {
   0x04, 0x48, 0x4b, 0xb5, 0x2a, 0xb5, 0x7e, 0x46,
@@ -1810,6 +1811,41 @@ fpc9200_raw_template_parse (const guint8  *data,
   return TRUE;
 }
 
+static GVariant *
+fpc9200_raw_template_merge_variant_new (const guint8 *old_images,
+                                        guint         old_count,
+                                        const guint8 *new_images,
+                                        guint         new_count)
+{
+  g_autoptr(GByteArray) merged = NULL;
+  guint keep_old = 0;
+  guint total;
+
+  if (new_count > FPC_9200_RAW_TEMPLATE_MAX_COUNT)
+    {
+      new_images += (new_count - FPC_9200_RAW_TEMPLATE_MAX_COUNT) * FPC_9200_IMAGE_SIZE;
+      new_count = FPC_9200_RAW_TEMPLATE_MAX_COUNT;
+    }
+
+  if (old_images && old_count > 0 &&
+      new_count < FPC_9200_RAW_TEMPLATE_MAX_COUNT)
+    keep_old = MIN (old_count, FPC_9200_RAW_TEMPLATE_MAX_COUNT - new_count);
+
+  if (old_images && old_count > keep_old)
+    old_images += (old_count - keep_old) * FPC_9200_IMAGE_SIZE;
+
+  total = keep_old + new_count;
+  merged = g_byte_array_sized_new (total * FPC_9200_IMAGE_SIZE);
+
+  if (keep_old > 0)
+    g_byte_array_append (merged, old_images, keep_old * FPC_9200_IMAGE_SIZE);
+
+  if (new_count > 0)
+    g_byte_array_append (merged, new_images, new_count * FPC_9200_IMAGE_SIZE);
+
+  return fpc9200_raw_template_variant_new (merged->data, total);
+}
+
 static void
 fpc9200_multisample_reset (FpiDeviceFpcMoc *self)
 {
@@ -1859,6 +1895,11 @@ fpc9200_multisample_fuse (FpiDeviceFpcMoc *self, FpPrint *print,
                           GError **error)
 {
   const guint img_size = FPC_9200_IMAGE_SIZE;
+  g_autoptr(GVariant) old_fpi_data = NULL;
+  const guint8 *old_data = NULL;
+  const guint8 *old_images = NULL;
+  gsize old_len = 0;
+  guint old_count = 0;
 
   if (self->multisample_count == 0)
     {
@@ -1880,14 +1921,33 @@ fpc9200_multisample_fuse (FpiDeviceFpcMoc *self, FpPrint *print,
       return FALSE;
     }
 
+  g_object_get (print, "fpi-data", &old_fpi_data, NULL);
+  if (old_fpi_data)
+    {
+      old_data = g_variant_get_fixed_array (old_fpi_data, &old_len, 1);
+      if (!fpc9200_raw_template_parse (old_data, old_len,
+                                       &old_count, &old_images, error))
+        {
+          fp_warn ("10a5:9200 ignoring invalid existing RAW template during update: %s",
+                   error && *error ? (*error)->message : "unknown error");
+          g_clear_error (error);
+          old_count = 0;
+          old_images = NULL;
+        }
+    }
+
   fpi_print_set_type (print, FPI_PRINT_RAW);
   g_object_set (print, "fpi-data",
-                fpc9200_raw_template_variant_new (self->multisample_buf->data,
-                                                  self->multisample_count),
+                fpc9200_raw_template_merge_variant_new (old_images,
+                                                        old_count,
+                                                        self->multisample_buf->data,
+                                                        self->multisample_count),
                 NULL);
 
-  fp_info ("10a5:9200 saved RAW template set with %d sample(s)",
-           self->multisample_count);
+  fp_info ("10a5:9200 saved RAW template set with %u old + %u new sample(s), max %u",
+           old_count,
+           self->multisample_count,
+           FPC_9200_RAW_TEMPLATE_MAX_COUNT);
 
   return TRUE;
 }
@@ -3247,8 +3307,9 @@ fpc_dev_probe (FpDevice *device)
       fp_dbg ("Disabling identify duplicate check path for 10a5:9200");
       fpi_device_update_features (device,
                                   FP_DEVICE_FEATURE_DUPLICATES_CHECK |
-                                  FP_DEVICE_FEATURE_IDENTIFY,
-                                  0);
+                                  FP_DEVICE_FEATURE_IDENTIFY |
+                                  FP_DEVICE_FEATURE_UPDATE_PRINT,
+                                  FP_DEVICE_FEATURE_UPDATE_PRINT);
     }
 
   /* Reserved for customer enroll scheme */
@@ -3461,6 +3522,13 @@ fpc_dev_template_delete (FpDevice *device)
   fp_dbg ("%s enter -->", G_STRFUNC);
 
   fpi_device_get_delete_data (device, &print);
+
+  if (fpc_is_9200 (device))
+    {
+      fp_info ("10a5:9200 delete: local RAW template only, skipping device storage delete");
+      fpi_device_delete_complete (device, NULL);
+      return;
+    }
 
   g_object_get (print, "fpi-data", &fpi_data, NULL);
 
