@@ -57,9 +57,26 @@
 #define FPC_EVT_FID_DATA (0x31)
 #define FPC_9200_ENROLL_SAMPLES (5)
 #define FPC_9200_IMAGE_SIZE (112 * 88)
-/* 9200 RAW matching thresholds — temporary, will be calibrated after data collection */
-#define FPC_9200_RAW_MATCH_THRESHOLD (200)
-#define FPC_9200_RAW_CENTER_THRESHOLD (350)
+/* 9200 RAW matching parameters — will be calibrated after data collection */
+#define FPC_9200_RAW_SEARCH_RADIUS (24)       /* displacement search window ±24px */
+#define FPC_9200_RAW_OFFSET_PENALTY (7)       /* penalty per pixel offset */
+#define FPC_9200_RAW_EDGE_MARGIN (8)          /* ignore edge pixels in NCC */
+#define FPC_9200_RAW_MATCH_THRESHOLD (200)    /* minimum NCC-based score to match */
+#define FPC_9200_RAW_CENTER_THRESHOLD (350)   /* minimum center-region score to match */
+#define FPC_9200_RAW_TEMPLATE_MAGIC "F9RM"    /* multi-template container format */
+#define FPC_9200_RAW_TEMPLATE_VERSION 1
+#define FPC_9200_RAW_TEMPLATE_HEADER_LEN 16
+#define FPC_9200_RAW_TEMPLATE_MAX_COUNT 5     /* max sub-templates per print */
+/* Probe quality minimums — reject low-quality verify attempts */
+#define FPC_9200_RAW_PROBE_MIN_STDDEV (10)    /* minimum stddev for probe image */
+#define FPC_9200_RAW_PROBE_MIN_CONTRAST (30)  /* minimum contrast for probe image */
+/* Quality weight factors for sub-template scoring */
+#define FPC_9200_RAW_QUALITY_STDDEV_NORM (30.0)   /* normalization for stddev weight */
+#define FPC_9200_RAW_QUALITY_CONTRAST_NORM (128.0) /* normalization for contrast weight */
+#define FPC_9200_RAW_QUALITY_DARK_NORM (50.0)      /* normalization for dark penalty */
+#define FPC_9200_RAW_QUALITY_BRIGHT_NORM (40.0)    /* normalization for bright penalty */
+#define FPC_9200_RAW_QUALITY_WEIGHT_MIN (0.3)      /* minimum quality weight */
+#define FPC_9200_RAW_QUALITY_WEIGHT_MAX (1.0)      /* maximum quality weight */
 #define FPC_DB_ID_LEN (16)
 #define FPC_IDENTITY_TYPE_WILDCARD (0x1)
 #define FPC_IDENTITY_TYPE_RESERVED (0x3)

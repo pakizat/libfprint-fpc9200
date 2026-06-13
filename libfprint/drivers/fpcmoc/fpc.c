@@ -33,13 +33,6 @@
 #define EP_IN_DEFAULT (1 | FPI_USB_ENDPOINT_IN)
 #define EP_IN_FPC9200 (2 | FPI_USB_ENDPOINT_IN)
 #define EP_IN_MAX_BUF_SIZE (2048)
-#define FPC_9200_RAW_SEARCH_RADIUS (24)
-#define FPC_9200_RAW_OFFSET_PENALTY (7)
-#define FPC_9200_RAW_EDGE_MARGIN (8)
-#define FPC_9200_RAW_TEMPLATE_MAGIC "F9RM"
-#define FPC_9200_RAW_TEMPLATE_VERSION 1
-#define FPC_9200_RAW_TEMPLATE_HEADER_LEN 16
-#define FPC_9200_RAW_TEMPLATE_MAX_COUNT 5
 
 static const guint8 fpc9200_default_psk[] = {
   0x04, 0x48, 0x4b, 0xb5, 0x2a, 0xb5, 0x7e, 0x46,
@@ -1984,6 +1977,33 @@ fpc9200_multisample_fuse (FpiDeviceFpcMoc *self, FpPrint *print,
   return TRUE;
 }
 
+static gdouble
+fpc9200_quality_weight (const Fpc9200ImageQuality *q)
+{
+  gdouble w;
+
+  /* Stddev weight: low stddev means blurry image */
+  w = (gdouble) q->stddev / FPC_9200_RAW_QUALITY_STDDEV_NORM;
+  w = CLAMP (w, FPC_9200_RAW_QUALITY_WEIGHT_MIN, FPC_9200_RAW_QUALITY_WEIGHT_MAX);
+
+  /* Contrast weight: low contrast means weak features */
+  gdouble c = (gdouble) q->contrast / FPC_9200_RAW_QUALITY_CONTRAST_NORM;
+  c = CLAMP (c, FPC_9200_RAW_QUALITY_WEIGHT_MIN, FPC_9200_RAW_QUALITY_WEIGHT_MAX);
+  w *= c;
+
+  /* Dark pixel penalty: too dark means insufficient pressure */
+  gdouble d = 1.0 - (gdouble) q->dark_pct / FPC_9200_RAW_QUALITY_DARK_NORM;
+  d = CLAMP (d, FPC_9200_RAW_QUALITY_WEIGHT_MIN, FPC_9200_RAW_QUALITY_WEIGHT_MAX);
+  w *= d;
+
+  /* Bright pixel penalty: too bright means excessive pressure */
+  gdouble b = 1.0 - (gdouble) q->bright_pct / FPC_9200_RAW_QUALITY_BRIGHT_NORM;
+  b = CLAMP (b, FPC_9200_RAW_QUALITY_WEIGHT_MIN, FPC_9200_RAW_QUALITY_WEIGHT_MAX);
+  w *= b;
+
+  return w;
+}
+
 static gint
 fpc9200_raw_match_score (const guint8 *templ,
                          const guint8 *probe,
@@ -2743,9 +2763,12 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
   gint best_score = G_MININT;
   gint best_raw_score = 0;
   gint best_center_score = 0;
+  gint best_weighted_score = G_MININT;
   gint best_dx = 0;
   gint best_dy = 0;
   guint best_index = 0;
+  gdouble best_template_weight = 0.0;
+  gdouble probe_quality_weight = 0.0;
   const guint width = 112;
   const guint height = 88;
   Fpc9200ImageQuality probe_quality;
