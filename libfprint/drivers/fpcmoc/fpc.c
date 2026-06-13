@@ -34,6 +34,7 @@
 #define EP_IN_FPC9200 (2 | FPI_USB_ENDPOINT_IN)
 #define EP_IN_MAX_BUF_SIZE (2048)
 #define FPC_9200_RAW_MATCH_THRESHOLD (500)
+#define FPC_9200_RAW_CENTER_THRESHOLD (350)
 #define FPC_9200_RAW_SEARCH_RADIUS (24)
 #define FPC_9200_RAW_OFFSET_PENALTY (7)
 #define FPC_9200_RAW_EDGE_MARGIN (8)
@@ -78,6 +79,16 @@ struct _FpiDeviceFpcMoc
   guint         multisample_count;
 };
 
+typedef struct
+{
+  gint mean;
+  gint stddev;
+  gint contrast;
+  gint edge;
+  gint dark_pct;
+  gint bright_pct;
+} Fpc9200ImageQuality;
+
 G_DEFINE_TYPE (FpiDeviceFpcMoc, fpi_device_fpcmoc, FP_TYPE_DEVICE);
 
 typedef void (*SynCmdMsgCallback) (FpiDeviceFpcMoc *self,
@@ -112,6 +123,70 @@ static const FpIdEntry id_table[] = {
 };
 
 static gboolean fpc_is_9200 (FpDevice *device);
+
+static Fpc9200ImageQuality
+fpc9200_raw_image_quality (const guint8 *image,
+                           guint         width,
+                           guint         height)
+{
+  Fpc9200ImageQuality q = {0};
+  gint64 sum = 0;
+  gint64 sum_sq = 0;
+  gint64 edge_sum = 0;
+  guint dark = 0;
+  guint bright = 0;
+  guint min_value = 255;
+  guint max_value = 0;
+  guint n = width * height;
+  guint edge_n = 0;
+
+  if (!image || width == 0 || height == 0)
+    return q;
+
+  for (guint y = 0; y < height; y++)
+    {
+      for (guint x = 0; x < width; x++)
+        {
+          guint value = image[y * width + x];
+
+          sum += value;
+          sum_sq += value * value;
+          min_value = MIN (min_value, value);
+          max_value = MAX (max_value, value);
+
+          if (value <= 16)
+            dark++;
+          if (value >= 240)
+            bright++;
+
+          if (x > 0 && y > 0)
+            {
+              edge_sum += ABS ((gint) value - image[y * width + x - 1]);
+              edge_sum += ABS ((gint) value - image[(y - 1) * width + x]);
+              edge_n += 2;
+            }
+        }
+    }
+
+  q.mean = (gint) ((sum + n / 2) / n);
+  q.contrast = (gint) (max_value - min_value);
+
+  if (n > 0)
+    {
+      gdouble mean = (gdouble) sum / n;
+      gdouble var = (gdouble) sum_sq / n - mean * mean;
+
+      q.stddev = var > 0.0 ? (gint) sqrt (var) : 0;
+    }
+
+  if (edge_n > 0)
+    q.edge = (gint) ((edge_sum + edge_n / 2) / edge_n);
+
+  q.dark_pct = (gint) ((dark * 100 + n / 2) / n);
+  q.bright_pct = (gint) ((bright * 100 + n / 2) / n);
+
+  return q;
+}
 
 static guint32
 fpc_normalize_evt_cmdid (guint32 cmdid)
@@ -1749,6 +1824,7 @@ fpc9200_multisample_add (FpiDeviceFpcMoc *self, GError **error)
 {
   const guint8 *image_data;
   gsize image_len = 0;
+  Fpc9200ImageQuality q;
 
   image_data = fpc9200_capture_image_data (self, &image_len, error);
   if (!image_data)
@@ -1761,6 +1837,16 @@ fpc9200_multisample_add (FpiDeviceFpcMoc *self, GError **error)
                    image_len, FPC_9200_IMAGE_SIZE);
       return;
     }
+
+  q = fpc9200_raw_image_quality (image_data, 112, 88);
+  fp_info ("10a5:9200 enroll sample quality[%u]: mean=%d stddev=%d contrast=%d edge=%d dark=%d%% bright=%d%%",
+           self->multisample_count + 1,
+           q.mean,
+           q.stddev,
+           q.contrast,
+           q.edge,
+           q.dark_pct,
+           q.bright_pct);
 
   g_byte_array_append (self->multisample_buf, image_data, image_len);
   self->multisample_count++;
@@ -2566,6 +2652,7 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
   guint best_index = 0;
   const guint width = 112;
   const guint height = 88;
+  Fpc9200ImageQuality probe_quality;
   FpiMatchResult result = FPI_MATCH_FAIL;
 
   if (error)
@@ -2631,6 +2718,15 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
       return;
     }
 
+  probe_quality = fpc9200_raw_image_quality (probe_data, width, height);
+  fp_info ("10a5:9200 probe quality: mean=%d stddev=%d contrast=%d edge=%d dark=%d%% bright=%d%%",
+           probe_quality.mean,
+           probe_quality.stddev,
+           probe_quality.contrast,
+           probe_quality.edge,
+           probe_quality.dark_pct,
+           probe_quality.bright_pct);
+
   for (guint i = 0; i < templ_count; i++)
     {
       gint score;
@@ -2639,6 +2735,7 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
       gint dx = 0;
       gint dy = 0;
       const guint8 *candidate = templ_images + i * FPC_9200_IMAGE_SIZE;
+      Fpc9200ImageQuality template_quality;
 
       score = fpc9200_raw_match_score (candidate, probe_data, width, height,
                                        &dx, &dy, &raw_score);
@@ -2646,9 +2743,16 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
                                                width / 4, height / 4,
                                                (width * 3) / 4, (height * 3) / 4,
                                                dx, dy);
+      template_quality = fpc9200_raw_image_quality (candidate, width, height);
 
-      fp_dbg ("10a5:9200 RAW template[%u/%u] score=%d raw=%d center=%d offset=%d,%d",
-              i + 1, templ_count, score, raw_score, center_score, dx, dy);
+      fp_dbg ("10a5:9200 RAW template[%u/%u] score=%d raw=%d center=%d offset=%d,%d quality(mean=%d stddev=%d contrast=%d edge=%d dark=%d%% bright=%d%%)",
+              i + 1, templ_count, score, raw_score, center_score, dx, dy,
+              template_quality.mean,
+              template_quality.stddev,
+              template_quality.contrast,
+              template_quality.edge,
+              template_quality.dark_pct,
+              template_quality.bright_pct);
 
       if (score > best_score)
         {
@@ -2665,11 +2769,12 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
     best_score = 0;
 
   /* Log score for threshold calibration */
-  fp_info ("10a5:9200 RAW match score: %d raw=%d center=%d (threshold %d, template %u/%u, offset %d,%d, radius %d, penalty %d)",
+  fp_info ("10a5:9200 RAW match score: %d raw=%d center=%d (threshold %d, center-threshold %d, template %u/%u, offset %d,%d, radius %d, penalty %d)",
            best_score,
            best_raw_score,
            best_center_score,
            FPC_9200_RAW_MATCH_THRESHOLD,
+           FPC_9200_RAW_CENTER_THRESHOLD,
            best_index + 1,
            templ_count,
            best_dx,
@@ -2677,7 +2782,8 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
            FPC_9200_RAW_SEARCH_RADIUS,
            FPC_9200_RAW_OFFSET_PENALTY);
 
-  if (best_score >= FPC_9200_RAW_MATCH_THRESHOLD)
+  if (best_score >= FPC_9200_RAW_MATCH_THRESHOLD &&
+      best_center_score >= FPC_9200_RAW_CENTER_THRESHOLD)
     result = FPI_MATCH_SUCCESS;
 
   scanned = fp_print_new (device);
