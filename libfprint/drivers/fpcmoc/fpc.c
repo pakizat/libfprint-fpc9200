@@ -2242,20 +2242,22 @@ fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
   if (self->enroll_stage < FPC_9200_ENROLL_SAMPLES)
     {
       static const char *positions[] = {
-        "center",
-        "slightly higher (upper area)",
-        "slightly lower (lower area)",
-        "slightly left",
-        "slightly right"
+        "center (1/7)",
+        "center-slightly right (2/7)",
+        "center-slightly left (3/7)",
+        "upper area (4/7)",
+        "lower area (5/7)",
+        "left area (6/7)",
+        "right area (7/7)"
       };
       fp_info ("10a5:9200 enroll: sample %d/%d captured, position: %s",
               self->enroll_stage, FPC_9200_ENROLL_SAMPLES,
-              positions[self->enroll_stage % 5]);
-      fp_info ("10a5:9200 enroll: please lift finger and place again at %s position",
-              positions[(self->enroll_stage) % 5]);
+              positions[self->enroll_stage % FPC_9200_ENROLL_SAMPLES]);
+      fp_info ("10a5:9200 enroll: please lift finger and place again at %s",
+              positions[self->enroll_stage % FPC_9200_ENROLL_SAMPLES]);
 
       /* Re-send ARM within the same TLS session for next sample.
-       * No need to re-initialize TLS — the device stays in the same session. */
+       * Do NOT send ABORT — it causes the device to disconnect from USB. */
       fpi_ssm_jump_to_state (self->task_ssm, FPC_ENROLL_CAPTURE);
       return;
     }
@@ -2288,7 +2290,7 @@ fpc_enroll_9200_fuse_cb (FpiDeviceFpcMoc *self,
       return;
     }
 
-  fp_info ("10a5:9200 fused multi-position template from %d samples (center + 4 directions), enroll completed",
+  fp_info ("10a5:9200 fused multi-position template from %d samples (3 center + 4 edge), enroll completed",
            FPC_9200_ENROLL_SAMPLES);
   fpi_ssm_mark_completed (self->task_ssm);
 }

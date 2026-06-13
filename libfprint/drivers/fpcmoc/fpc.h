@@ -55,7 +55,7 @@
 #define FPC_EVT_IMG (0x08)
 #define FPC_EVT_REFRESH_SENSOR (0x20)
 #define FPC_EVT_FID_DATA (0x31)
-#define FPC_9200_ENROLL_SAMPLES (5)
+#define FPC_9200_ENROLL_SAMPLES (7)
 #define FPC_9200_IMAGE_SIZE (112 * 88)
 /* 9200 RAW matching parameters — will be calibrated after data collection */
 #define FPC_9200_RAW_SEARCH_RADIUS (24)       /* displacement search window ±24px */
@@ -66,7 +66,7 @@
 #define FPC_9200_RAW_TEMPLATE_MAGIC "F9RM"    /* multi-template container format */
 #define FPC_9200_RAW_TEMPLATE_VERSION 1
 #define FPC_9200_RAW_TEMPLATE_HEADER_LEN 16
-#define FPC_9200_RAW_TEMPLATE_MAX_COUNT 5     /* max sub-templates per print */
+#define FPC_9200_RAW_TEMPLATE_MAX_COUNT 7     /* max sub-templates per print: 3 center + 4 edge */
 /* Probe quality minimums — reject low-quality verify attempts */
 #define FPC_9200_RAW_PROBE_MIN_STDDEV (10)    /* minimum stddev for probe image */
 #define FPC_9200_RAW_PROBE_MIN_CONTRAST (30)  /* minimum contrast for probe image */
