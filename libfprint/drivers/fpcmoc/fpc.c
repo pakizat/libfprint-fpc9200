@@ -1092,6 +1092,13 @@ check_data (void *data, GError **error)
   return TRUE;
 }
 
+/* Restart an SSM from a given state (for retrying without full re-init) */
+static void
+fpc_ssm_restart (FpiSsm *ssm, int state)
+{
+  fpi_ssm_jump_to_state (ssm, state);
+}
+
 static void
 fpc_evt_cb (FpiDeviceFpcMoc *self,
             void            *data,
@@ -1102,6 +1109,17 @@ fpc_evt_cb (FpiDeviceFpcMoc *self,
 
   if (!check_data (data, &error))
     {
+      /* During enroll multi-sample ARM, timeout means no finger yet.
+       * Re-send ARM instead of failing, so user has time to place finger. */
+      if (self->task_ssm &&
+          (fpi_ssm_get_cur_state (self->task_ssm) == FPC_ENROLL_CAPTURE) &&
+          g_error_matches (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT))
+        {
+          fp_dbg ("10a5:9200 enroll ARM timeout, re-sending ARM for next sample...");
+          fpc_ssm_restart (self->task_ssm, FPC_ENROLL_CAPTURE);
+          return;
+        }
+
       fp_err ("%s error: %s", G_STRFUNC, error->message);
       fpi_ssm_mark_failed (self->task_ssm, error);
       return;
@@ -1886,6 +1904,9 @@ fpc9200_multisample_add (FpiDeviceFpcMoc *self, GError **error)
   self->multisample_count++;
   fp_dbg ("10a5:9200 multisample: added frame %d (%zu bytes)",
           self->multisample_count, image_len);
+
+  /* Clear capture buffer after successful extraction for next sample. */
+  g_byte_array_set_size (self->capture_plain, 0);
 }
 
 static gboolean
@@ -2168,9 +2189,10 @@ fpc_enroll_9200_abort_cb (FpiDeviceFpcMoc *self,
     }
 
   g_usleep (500000);
-  /* Jump back to SET_S0 to start next sample cycle: S0 → REFRESH → CAPTURE → GET_IMG */
+  /* Jump back to CAPTURE to restart ARM for next sample.
+   * Device is still in valid state, no need for full re-init. */
   self->do_cleanup = FALSE;
-  fpi_ssm_jump_to_state (self->task_ssm, FPC_ENROLL_SET_S0);
+  fpi_ssm_jump_to_state (self->task_ssm, FPC_ENROLL_CAPTURE);
 }
 
 static void
@@ -2179,7 +2201,6 @@ fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
                             GError          *error)
 {
   FpDevice *device = FP_DEVICE (self);
-  CommandData cmd_data = {0};
 
   if (error)
     {
@@ -2198,7 +2219,6 @@ fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
   self->enroll_stage++;
   fpi_device_enroll_progress (device, self->enroll_stage, NULL, NULL);
 
-  /* Log position guidance for the user */
   if (self->enroll_stage < FPC_9200_ENROLL_SAMPLES)
     {
       static const char *positions[] = {
@@ -2214,16 +2234,9 @@ fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
       fp_info ("10a5:9200 enroll: please lift finger and place again at %s position",
               positions[(self->enroll_stage) % 5]);
 
-      /* Abort current session and restart for next sample */
-      cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE;
-      cmd_data.request = FPC_CMD_ABORT;
-      cmd_data.value = 0x1;
-      cmd_data.index = 0x0;
-      cmd_data.data = NULL;
-      cmd_data.data_len = 0;
-      cmd_data.callback = fpc_enroll_9200_abort_cb;
-
-      fpc_sensor_cmd (self, FALSE, &cmd_data);
+      /* Re-send ARM within the same TLS session for next sample.
+       * No need to re-initialize TLS — the device stays in the same session. */
+      fpi_ssm_jump_to_state (self->task_ssm, FPC_ENROLL_CAPTURE);
       return;
     }
 
@@ -2366,6 +2379,10 @@ fpc_enroll_sm_run_state (FpiSsm *ssm, FpDevice *device)
           {
             fp_dbg ("Using random capture id 0x%08x for 10a5:9200 enroll ARM",
                     capture_id);
+            /* After END_CAPTURE, the device needs time to re-arm.
+             * Skip delay for the first sample (enroll_stage == 0). */
+            if (self->enroll_stage > 0)
+              g_usleep (300000);
           }
 
         fpi_device_report_finger_status_changes (device,
@@ -2432,17 +2449,11 @@ fpc_enroll_sm_run_state (FpiSsm *ssm, FpDevice *device)
     case FPC_ENROLL_END_CAPTURE:
       if (fpc_is_9200 (device))
         {
-          fp_dbg ("Ending 10a5:9200 enroll capture sample");
-
-          cmd_data.cmdtype = FPC_CMDTYPE_TO_DEVICE;
-          cmd_data.request = FPC_CMD_END_CAPTURE;
-          cmd_data.value = 0x0;
-          cmd_data.index = 0x0;
-          cmd_data.data = NULL;
-          cmd_data.data_len = 0;
-          cmd_data.callback = fpc_enroll_9200_end_capture_cb;
-
-          fpc_sensor_cmd (self, FALSE, &cmd_data);
+          /* Skip END_CAPTURE — sending it causes the device to enter a
+           * low-power/disconnected state. Instead, go directly to COLLECT
+           * to save the captured data, then back to CAPTURE for next sample. */
+          fp_dbg ("10a5:9200 skipping END_CAPTURE to keep device active");
+          fpi_ssm_jump_to_state (ssm, FPC_ENROLL_COLLECT);
           break;
         }
 
