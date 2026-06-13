@@ -33,7 +33,7 @@
 #define EP_IN_DEFAULT (1 | FPI_USB_ENDPOINT_IN)
 #define EP_IN_FPC9200 (2 | FPI_USB_ENDPOINT_IN)
 #define EP_IN_MAX_BUF_SIZE (2048)
-#define FPC_9200_RAW_MATCH_THRESHOLD (500)
+#define FPC_9200_RAW_MATCH_THRESHOLD (200)
 #define FPC_9200_RAW_CENTER_THRESHOLD (350)
 #define FPC_9200_RAW_SEARCH_RADIUS (24)
 #define FPC_9200_RAW_OFFSET_PENALTY (7)
@@ -2855,7 +2855,10 @@ fpc9200_verify_raw_match_cb (FpiDeviceFpcMoc *self,
            FPC_9200_RAW_SEARCH_RADIUS,
            FPC_9200_RAW_OFFSET_PENALTY);
 
-  if (best_score >= FPC_9200_RAW_MATCH_THRESHOLD &&
+  /* Multi-sample matching: use OR logic to reduce false negatives.
+   * A low raw score can still be a match if the center correlation is high,
+   * especially for small 112x88 press-type sensors where finger placement varies. */
+  if (best_score >= FPC_9200_RAW_MATCH_THRESHOLD ||
       best_center_score >= FPC_9200_RAW_CENTER_THRESHOLD)
     result = FPI_MATCH_SUCCESS;
 
