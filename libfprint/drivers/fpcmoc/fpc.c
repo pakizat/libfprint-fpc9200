@@ -34,9 +34,6 @@
 #define EP_IN_FPC9200 (2 | FPI_USB_ENDPOINT_IN)
 #define EP_IN_MAX_BUF_SIZE (2048)
 
-/* Enroll sample count: default 7, set to 1 for single-capture dataset mode */
-int fpc9200_enroll_samples = 7;
-
 static const guint8 fpc9200_default_psk[] = {
   0x04, 0x48, 0x4b, 0xb5, 0x2a, 0xb5, 0x7e, 0x46,
   0xa5, 0x97, 0x45, 0x00, 0x91, 0x5f, 0x4b, 0x98,
@@ -2242,7 +2239,7 @@ fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
   self->enroll_stage++;
   fpi_device_enroll_progress (device, self->enroll_stage, NULL, NULL);
 
-  if (self->enroll_stage < fpc9200_enroll_samples)
+  if (self->enroll_stage < FPC_9200_ENROLL_SAMPLES)
     {
       static const char *positions[] = {
         "center (1/7)",
@@ -2254,10 +2251,10 @@ fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
         "right area (7/7)"
       };
       fp_info ("10a5:9200 enroll: sample %d/%d captured, position: %s",
-              self->enroll_stage, fpc9200_enroll_samples,
-              positions[self->enroll_stage % fpc9200_enroll_samples]);
+              self->enroll_stage, FPC_9200_ENROLL_SAMPLES,
+              positions[self->enroll_stage % FPC_9200_ENROLL_SAMPLES]);
       fp_info ("10a5:9200 enroll: please lift finger and place again at %s",
-              positions[self->enroll_stage % fpc9200_enroll_samples]);
+              positions[self->enroll_stage % FPC_9200_ENROLL_SAMPLES]);
 
       /* Re-send ARM within the same TLS session for next sample.
        * Do NOT send ABORT — it causes the device to disconnect from USB. */
@@ -2266,7 +2263,7 @@ fpc_enroll_9200_collect_cb (FpiDeviceFpcMoc *self,
     }
 
   fp_info ("10a5:9200 enroll: all %d samples captured, fusing multi-position template...",
-          fpc9200_enroll_samples);
+          FPC_9200_ENROLL_SAMPLES);
   fpi_ssm_next_state (self->task_ssm);
 }
 
@@ -2294,7 +2291,7 @@ fpc_enroll_9200_fuse_cb (FpiDeviceFpcMoc *self,
     }
 
   fp_info ("10a5:9200 fused multi-position template from %d samples (3 center + 4 edge), enroll completed",
-           fpc9200_enroll_samples);
+           FPC_9200_ENROLL_SAMPLES);
   fpi_ssm_mark_completed (self->task_ssm);
 }
 
@@ -3396,7 +3393,7 @@ fpc_dev_probe (FpDevice *device)
       break;
 
     case 0x9200:
-      self->max_enroll_stage = fpc9200_enroll_samples;
+      self->max_enroll_stage = FPC_9200_ENROLL_SAMPLES;
       break;
 
     default:
