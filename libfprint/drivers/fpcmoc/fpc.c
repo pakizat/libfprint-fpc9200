@@ -1900,6 +1900,7 @@ fpc9200_multisample_fuse (FpiDeviceFpcMoc *self, FpPrint *print,
   const guint8 *old_images = NULL;
   gsize old_len = 0;
   guint old_count = 0;
+  FpiPrintType print_type;
 
   if (self->multisample_count == 0)
     {
@@ -1936,7 +1937,19 @@ fpc9200_multisample_fuse (FpiDeviceFpcMoc *self, FpPrint *print,
         }
     }
 
-  fpi_print_set_type (print, FPI_PRINT_RAW);
+  g_object_get (print, "fpi-type", &print_type, NULL);
+  if (print_type == FPI_PRINT_UNDEFINED)
+    fpi_print_set_type (print, FPI_PRINT_RAW);
+  else if (print_type != FPI_PRINT_RAW)
+    {
+      g_set_error (error,
+                   G_IO_ERROR,
+                   G_IO_ERROR_INVALID_DATA,
+                   "10a5:9200 update template has unexpected print type %d",
+                   print_type);
+      return FALSE;
+    }
+
   g_object_set (print, "fpi-data",
                 fpc9200_raw_template_merge_variant_new (old_images,
                                                         old_count,
