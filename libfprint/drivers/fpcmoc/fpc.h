@@ -55,7 +55,11 @@
 #define FPC_EVT_IMG (0x08)
 #define FPC_EVT_REFRESH_SENSOR (0x20)
 #define FPC_EVT_FID_DATA (0x31)
-#define FPC_9200_ENROLL_SAMPLES (7)
+/* Single-capture mode for dataset collection (1 sample per enroll) */
+/* Enroll samples: 7 for normal, 1 for single-capture dataset mode */
+extern int fpc9200_enroll_samples;  /* default 7, set to 1 for capture mode */
+#define FPC_9200_ENROLL_SAMPLES_DEFAULT (7)
+#define FPC_9200_CAPTURE_SAMPLES (1)  /* for --capture-mode */
 #define FPC_9200_IMAGE_SIZE (112 * 88)
 /* 9200 RAW matching parameters — will be calibrated after data collection */
 #define FPC_9200_RAW_SEARCH_RADIUS (24)       /* displacement search window ±24px */
